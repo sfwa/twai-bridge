@@ -23,6 +23,7 @@ constexpr uint8_t kMaxEapolRetries = 5U;
 constexpr uint64_t kClientIdleTimeoutUs = 120000000ULL;  // 120 s
 constexpr uint64_t kClientAuthTimeoutUs = 15000000ULL;   // 15 s
 constexpr uint64_t kPhyPollIntervalUs = 100000ULL;       // 100 ms
+constexpr uint64_t kPsFrameMaxAgeUs = 5000000ULL;        // 5 s
 
 inline bool mac_equal(const uint8_t a[6], const uint8_t b[6]) {
   return std::memcmp(a, b, 6U) == 0;
@@ -103,6 +104,9 @@ bool WifiAp::start(const uint8_t ap_mac[6], const ApConfig& cfg,
 #endif
 
   running_ = true;
+  mac_tx_submitted_ = mac_.tx_done_count() + mac_.tx_fail_count();
+  last_mac_tx_fail_ = mac_.tx_fail_count();
+  inflight_ = TxInFlight{};
   if (!reconfigure(cfg, now_us)) {
     stop();
     return false;
@@ -125,6 +129,9 @@ bool WifiAp::reconfigure(const ApConfig& cfg, uint64_t now_us) {
     }
   }
   eth_rx_.clear();
+  for (auto& pf : ps_q_) pf.valid = false;
+  inflight_ = TxInFlight{};
+  now_us_ = now_us;
 
   std::memset(ssid_, 0, sizeof(ssid_));
   std::memcpy(ssid_, cfg.ssid, slen);
@@ -165,6 +172,8 @@ void WifiAp::stop() {
   }
   mac_.close();
   eth_rx_.clear();
+  for (auto& pf : ps_q_) pf.valid = false;
+  inflight_ = TxInFlight{};
   running_ = false;
 }
 
@@ -225,14 +234,24 @@ WifiAp::Client* WifiAp::alloc_client(const uint8_t mac[6], uint64_t now_us) {
   return &c;
 }
 
+bool WifiAp::mac_tx(const uint8_t* mpdu, size_t len,
+                    mucore::hal::WifiTxRate rate, bool wait_for_ack) {
+  const bool ok = mac_.transmit(mpdu, len, rate, wait_for_ack);
+  if (ok) mac_tx_submitted_++;
+  return ok;
+}
+
 void WifiAp::drop_client(Client& c, bool send_deauth_frame, uint16_t reason) {
+  if (c.state != ClientState::unused) {
+    purge_ps_for(c.mac);
+  }
   if (send_deauth_frame && c.state != ClientState::unused) {
     uint8_t frame[32]{};
     const size_t flen =
         build_deauth(frame, sizeof(frame), c.mac, ap_mac_, ap_mac_, ++tx_seq_,
                      reason);
     if (flen > 0U) {
-      (void)mac_.transmit(frame, flen, mucore::hal::WifiTxRate::g_6m, false);
+      (void)mac_tx(frame, flen, mucore::hal::WifiTxRate::g_6m, false);
     }
   }
   c = Client{};
@@ -301,8 +320,18 @@ size_t WifiAp::build_beacon_or_probe_body(uint8_t* out, size_t cap,
     return 0U;
   }
   if (include_tim) {
-    static constexpr uint8_t kTim[4] = {0x00U, 0x01U, 0x00U, 0x00U};
-    if (!append_ie(out, cap, pos, 5U, kTim, sizeof(kTim))) return 0U;
+    // IEEE 802.11 §9.4.2.5 TIM IE: DTIM Count=0, DTIM Period=1, Bitmap Ctrl=0,
+    // Partial Virtual Bitmap byte 0 setting bit `c.aid` (1..4) for any client
+    // with buffered Power-Save frames.
+    uint8_t pvb = 0U;
+    for (const auto& c : clients_) {
+      if (c.state == ClientState::authorized && c.ps_sleeping &&
+          c.aid >= 1U && c.aid <= 7U && ps_count_for(c.mac) > 0U) {
+        pvb |= static_cast<uint8_t>(1U << c.aid);
+      }
+    }
+    const uint8_t tim[4] = {0x00U, 0x01U, 0x00U, pvb};
+    if (!append_ie(out, cap, pos, 5U, tim, sizeof(tim))) return 0U;
   }
   static constexpr uint8_t kErp[1] = {0x00U};
   if (!append_ie(out, cap, pos, 42U, kErp, sizeof(kErp))) return 0U;
@@ -322,7 +351,7 @@ void WifiAp::send_beacon(uint64_t now_us) {
   const size_t len = build_beacon_or_probe_body(
       tx_mpdu_buf_, sizeof(tx_mpdu_buf_), kMgmtBeacon, kBcastMac, now_us, true);
   if (len > 0U &&
-      mac_.transmit(tx_mpdu_buf_, len, mucore::hal::WifiTxRate::b_1m, false)) {
+      mac_tx(tx_mpdu_buf_, len, mucore::hal::WifiTxRate::b_1m, false)) {
     stats_.beacons_tx++;
   }
   last_beacon_us_ = now_us;
@@ -336,7 +365,7 @@ void WifiAp::send_probe_resp(const uint8_t dst_mac[6], uint64_t now_us) {
   // before our 1 Mbps Probe Response finishes, which would otherwise stall TX
   // slot 4 waiting for an ACK timeout during active client TCP transfers.
   if (len > 0U &&
-      mac_.transmit(tx_mpdu_buf_, len, mucore::hal::WifiTxRate::b_1m, false)) {
+      mac_tx(tx_mpdu_buf_, len, mucore::hal::WifiTxRate::b_1m, false)) {
     stats_.probe_resp_tx++;
   }
 }
@@ -347,7 +376,7 @@ void WifiAp::send_auth_resp(const uint8_t dst_mac[6], uint16_t status) {
   store_le16(frame + 24U, 0U);  // Open System
   store_le16(frame + 26U, 2U);  // Auth sequence #2 (AP -> STA)
   store_le16(frame + 28U, status);
-  (void)mac_.transmit(frame, 30U, mucore::hal::WifiTxRate::g_6m, true);
+  (void)mac_tx(frame, 30U, mucore::hal::WifiTxRate::g_6m, true);
 }
 
 void WifiAp::send_assoc_resp(const uint8_t dst_mac[6], bool reassoc,
@@ -365,7 +394,7 @@ void WifiAp::send_assoc_resp(const uint8_t dst_mac[6], bool reassoc,
                   sizeof(kSupportedRates));
   (void)append_ie(frame, sizeof(frame), pos, 50U, kExtSupportedRates,
                   sizeof(kExtSupportedRates));
-  (void)mac_.transmit(frame, pos, mucore::hal::WifiTxRate::g_6m, true);
+  (void)mac_tx(frame, pos, mucore::hal::WifiTxRate::g_6m, true);
 }
 
 bool WifiAp::transmit_data_to(const uint8_t addr1[6], const uint8_t src_mac[6],
@@ -373,12 +402,22 @@ bool WifiAp::transmit_data_to(const uint8_t addr1[6], const uint8_t src_mac[6],
                               size_t payload_len, const uint8_t* tk_or_gtk,
                               uint8_t key_id, uint64_t& pn, bool encrypt,
                               bool wait_for_ack,
-                              mucore::hal::WifiTxRate rate) {
+                              mucore::hal::WifiTxRate rate, bool more_data,
+                              bool retry_flag, const uint16_t* explicit_seq,
+                              const uint64_t* explicit_pn) {
   uint8_t hdr[24]{};
+  const uint16_t seq = (explicit_seq != nullptr) ? *explicit_seq : ++tx_seq_;
+  const uint64_t use_pn = (explicit_pn != nullptr) ? *explicit_pn : pn;
   // FromDS = 1, ToDS = 0: addr1 = DA, addr2 = BSSID (AP), addr3 = SA.
   if (build_data_header(hdr, sizeof(hdr), false, true, addr1, ap_mac_, src_mac,
-                        ++tx_seq_) != 24U) {
+                        seq) != 24U) {
     return false;
+  }
+  if (more_data) {
+    hdr[1] |= 0x20U;  // Frame Control More Data bit (IEEE 802.11 §9.2.4.1.8)
+  }
+  if (retry_flag) {
+    hdr[1] |= 0x08U;  // Frame Control Retry bit (IEEE 802.11 §9.2.4.1.5)
   }
   const size_t llc_len = build_llc_snap(llc_scratch_, sizeof(llc_scratch_),
                                         ethertype, payload, payload_len);
@@ -387,7 +426,7 @@ bool WifiAp::transmit_data_to(const uint8_t addr1[6], const uint8_t src_mac[6],
   size_t mpdu_len = 0U;
   if (encrypt) {
     if (tk_or_gtk == nullptr) return false;
-    mpdu_len = crypto::ccmp_encrypt(tk_or_gtk, key_id, pn, hdr, 24U,
+    mpdu_len = crypto::ccmp_encrypt(tk_or_gtk, key_id, use_pn, hdr, 24U,
                                     llc_scratch_, llc_len, tx_mpdu_buf_,
                                     sizeof(tx_mpdu_buf_), aes_fn_);
     if (mpdu_len == 0U) return false;
@@ -398,8 +437,8 @@ bool WifiAp::transmit_data_to(const uint8_t addr1[6], const uint8_t src_mac[6],
     mpdu_len = 24U + llc_len;
   }
 
-  const bool ok = mac_.transmit(tx_mpdu_buf_, mpdu_len, rate, wait_for_ack);
-  if (ok && encrypt) {
+  const bool ok = mac_tx(tx_mpdu_buf_, mpdu_len, rate, wait_for_ack);
+  if (ok && encrypt && explicit_pn == nullptr) {
     pn++;
   }
   return ok;
@@ -614,7 +653,7 @@ void WifiAp::handle_data(const MacHeader& hdr, const uint8_t* mpdu, size_t len,
       const size_t flen = build_deauth(frame, sizeof(frame), hdr.addr2, ap_mac_,
                                        ap_mac_, ++tx_seq_, 7U);
       if (flen > 0U) {
-        (void)mac_.transmit(frame, flen, mucore::hal::WifiTxRate::g_6m, false);
+        (void)mac_tx(frame, flen, mucore::hal::WifiTxRate::g_6m, false);
       }
       last_class3_deauth_us_ = now_us;
     }
@@ -622,8 +661,23 @@ void WifiAp::handle_data(const MacHeader& hdr, const uint8_t* mpdu, size_t len,
   }
   c->last_seen_us = now_us;
 
+  // Track IEEE 802.11 Power Management bit (FC1 bit 4 = 0x10) on every Data /
+  // Null Data / QoS Null frame from this client.
+  const bool pm = (mpdu[1] & 0x10U) != 0U;
+  if (c->state == ClientState::authorized) {
+    if (pm && !c->ps_sleeping) {
+      c->ps_sleeping = true;
+      stats_.pm_sleep_rx++;
+    } else if (!pm && c->ps_sleeping) {
+      c->ps_sleeping = false;
+      c->ps_poll_credits = 0U;
+      stats_.pm_wake_rx++;
+      pump_tx(now_us);
+    }
+  }
+
   // Ignore Null Data / QoS Null keepalive frames (subtype bit 2 set) after
-  // refreshing client activity timestamp.
+  // updating activity timestamp and Power-Save state.
   if ((hdr.subtype & 0x04U) != 0U) return;
 
   const uint8_t* llc_body = nullptr;
@@ -703,6 +757,23 @@ void WifiAp::handle_data(const MacHeader& hdr, const uint8_t* mpdu, size_t len,
 }
 
 void WifiAp::handle_rx_mpdu(const uint8_t* mpdu, size_t len, uint64_t now_us) {
+  if (mpdu == nullptr || len < 16U) return;
+  const uint8_t type = static_cast<uint8_t>((mpdu[0] >> 2) & 0x03U);
+  const uint8_t subtype = static_cast<uint8_t>((mpdu[0] >> 4) & 0x0FU);
+  // IEEE 802.11 Control PS-Poll (16 bytes: FC[2], AID[2], BSSID[6], TA[6]).
+  if (type == 1U && subtype == 10U) {
+    if (mac_equal(mpdu + 4U, ap_mac_)) {
+      if (Client* c = find_client(mpdu + 10U)) {
+        if (c->state == ClientState::authorized) {
+          c->last_seen_us = now_us;
+          if (c->ps_poll_credits < 8U) c->ps_poll_credits++;
+          pump_tx(now_us);
+        }
+      }
+    }
+    return;
+  }
+
   MacHeader hdr{};
   if (!parse_mac_header(mpdu, len, hdr)) return;
   if (hdr.type == kFrameTypeMgmt) {
@@ -712,15 +783,211 @@ void WifiAp::handle_rx_mpdu(const uint8_t* mpdu, size_t len, uint64_t now_us) {
   }
 }
 
+bool WifiAp::enqueue_unicast_frame(const uint8_t dst_mac[6],
+                                   const uint8_t* eth_frame, size_t len,
+                                   bool ps_buffered) {
+  if (eth_frame == nullptr || len < 14U || len > kMaxEthFrameBytes) {
+    return false;
+  }
+  for (auto& pf : ps_q_) {
+    if (!pf.valid) {
+      pf = PsFrame{};
+      pf.valid = true;
+      pf.was_ps_buffered = ps_buffered;
+      std::memcpy(pf.dst_mac, dst_mac, 6U);
+      pf.enqueued_us = now_us_;
+      pf.len = static_cast<uint16_t>(len);
+      std::memcpy(pf.data, eth_frame, len);
+      if (ps_buffered) stats_.ps_buffered++;
+      return true;
+    }
+  }
+  return false;
+}
+
+size_t WifiAp::ps_count_for(const uint8_t mac[6]) const {
+  size_t n = 0U;
+  for (const auto& pf : ps_q_) {
+    if (pf.valid && mac_equal(pf.dst_mac, mac)) n++;
+  }
+  return n;
+}
+
+void WifiAp::remove_queue_index(size_t idx) {
+  if (idx >= kPsQueueDepth) return;
+  if (inflight_.active) {
+    if (inflight_.q_index == idx) {
+      inflight_.cancelled = true;
+    } else if (inflight_.q_index > idx) {
+      inflight_.q_index--;
+    }
+  }
+  for (size_t j = idx; j + 1U < kPsQueueDepth; j++) {
+    ps_q_[j] = ps_q_[j + 1U];
+  }
+  ps_q_[kPsQueueDepth - 1U].valid = false;
+}
+
+void WifiAp::pump_tx(uint64_t now_us) {
+  for (int step = 0; step < 8; step++) {
+    const uint32_t done = mac_.tx_done_count();
+    const uint32_t fail = mac_.tx_fail_count();
+    const uint32_t completed = done + fail;
+
+    if (inflight_.active) {
+      const bool finished =
+          static_cast<int32_t>(completed - inflight_.target_completed) >= 0;
+      const bool timed_out = (now_us - inflight_.started_us) >= 100000ULL;
+      if (!finished && !timed_out) {
+        return;
+      }
+      const bool failed = finished && (fail != inflight_.fail_before);
+      const bool cancelled = inflight_.cancelled;
+      const size_t idx = inflight_.q_index;
+      inflight_.active = false;
+      inflight_.cancelled = false;
+
+      if (!cancelled && idx < kPsQueueDepth && ps_q_[idx].valid) {
+        Client* c = find_client(ps_q_[idx].dst_mac);
+        if (!failed || c == nullptr || c->state != ClientState::authorized) {
+          if (!failed) {
+            stats_.data_tx++;
+            if (ps_q_[idx].was_ps_buffered) stats_.ps_flushed++;
+          }
+          remove_queue_index(idx);
+        } else if (c->ps_sleeping) {
+          // Client entered PM=1 while this frame was in flight: keep it queued
+          // for TIM wakeup without burning retries into a sleeping radio.
+          if (!ps_q_[idx].was_ps_buffered) {
+            ps_q_[idx].was_ps_buffered = true;
+            stats_.ps_buffered++;
+          }
+          ps_q_[idx].retries = 0U;
+        } else if (ps_q_[idx].retries < kMaxTxRetries) {
+          ps_q_[idx].retries++;
+          stats_.tx_retries++;
+        } else {
+          stats_.tx_retry_drops++;
+          remove_queue_index(idx);
+        }
+      }
+    }
+
+    // Wait until any preceding Beacon / Mgmt frame has cleared the single HW
+    // TX slot so ACK/fail attribution for our unicast Data frame is exact.
+    if (static_cast<int32_t>(completed - mac_tx_submitted_) < 0) {
+      return;
+    }
+
+    size_t pick = kPsQueueDepth;
+    Client* pick_client = nullptr;
+    for (size_t i = 0; i < kPsQueueDepth; i++) {
+      if (!ps_q_[i].valid) continue;
+      Client* c = find_client(ps_q_[i].dst_mac);
+      if (c == nullptr || c->state != ClientState::authorized) {
+        remove_queue_index(i);
+        pick = kPsQueueDepth;
+        i = 0U;
+        continue;
+      }
+      if (!c->ps_sleeping || c->ps_poll_credits > 0U) {
+        pick = i;
+        pick_client = c;
+        break;
+      }
+    }
+    if (pick >= kPsQueueDepth || pick_client == nullptr) return;
+
+    PsFrame& pf = ps_q_[pick];
+    const bool has_more = ps_count_for(pick_client->mac) > 1U;
+    const bool is_retry = pf.retries > 0U;
+
+    if (!pf.has_mpdu_seq) {
+      pf.mpdu_seq = ++tx_seq_;
+      pf.mpdu_pn = use_wpa2_ ? pick_client->tx_pn++ : 0ULL;
+      pf.has_mpdu_seq = true;
+    }
+
+    // Automatic rate fallback on L2 retries: 24 Mbps -> 12 Mbps -> 6 Mbps.
+    mucore::hal::WifiTxRate rate = data_rate_;
+    if (pf.retries == 1U) {
+      rate = mucore::hal::WifiTxRate::g_12m;
+    } else if (pf.retries >= 2U) {
+      rate = mucore::hal::WifiTxRate::g_6m;
+    }
+
+    const uint8_t* eth = pf.data;
+    const uint8_t* src = eth + 6U;
+    const uint16_t ethertype = load_be16(eth + 12U);
+    const uint8_t* payload = eth + 14U;
+    const size_t payload_len = pf.len - 14U;
+    const uint32_t fail_before = mac_.tx_fail_count();
+
+    if (!transmit_data_to(pick_client->mac, src, ethertype, payload,
+                          payload_len, pick_client->tk, 0U, pick_client->tx_pn,
+                          use_wpa2_, true, rate, has_more, is_retry,
+                          &pf.mpdu_seq, &pf.mpdu_pn)) {
+      return;
+    }
+
+    if (pick_client->ps_sleeping && pick_client->ps_poll_credits > 0U) {
+      pick_client->ps_poll_credits--;
+    }
+    inflight_.active = true;
+    inflight_.cancelled = false;
+    inflight_.q_index = pick;
+    inflight_.target_completed = mac_tx_submitted_;
+    inflight_.fail_before = fail_before;
+    inflight_.started_us = now_us;
+  }
+}
+
+void WifiAp::purge_ps_for(const uint8_t mac[6]) {
+  size_t i = 0U;
+  while (i < kPsQueueDepth) {
+    if (ps_q_[i].valid && mac_equal(ps_q_[i].dst_mac, mac)) {
+      remove_queue_index(i);
+    } else {
+      i++;
+    }
+  }
+}
+
+void WifiAp::expire_ps_frames(uint64_t now_us) {
+  size_t i = 0U;
+  while (i < kPsQueueDepth) {
+    if (ps_q_[i].valid &&
+        !(inflight_.active && !inflight_.cancelled && inflight_.q_index == i) &&
+        (now_us - ps_q_[i].enqueued_us) >= kPsFrameMaxAgeUs) {
+      remove_queue_index(i);
+    } else {
+      i++;
+    }
+  }
+}
+
 void WifiAp::poll(uint64_t now_us) {
   if (!running_) return;
+  now_us_ = now_us;
 
   // Drain received MPDUs from MAC ring.
   mucore::hal::WifiRxMeta meta{};
-  for (int i = 0; i < 8; i++) {
+  for (int i = 0; i < 12; i++) {
     const size_t n = mac_.receive(rx_mpdu_buf_, sizeof(rx_mpdu_buf_), meta);
     if (n == 0U) break;
     handle_rx_mpdu(rx_mpdu_buf_, n, now_us);
+  }
+
+  expire_ps_frames(now_us);
+  pump_tx(now_us);
+
+  const uint32_t tf = mac_.tx_fail_count();
+  if (tf != last_mac_tx_fail_) {
+    last_mac_tx_fail_ = tf;
+#if defined(MUCORE_ESP32C3)
+    // Snapshot ESP32-C3 HW TX slot 4 PMD status register for diagnostics.
+    stats_.last_tx_pmd = mucore::mmio::read(0x60033000U + 0x11F0U + 4U * 0x4CU);
+#endif
   }
 
   // Periodic Beacon TX (~102.4 ms).
@@ -782,11 +1049,11 @@ bool WifiAp::send_eth(const uint8_t* eth_frame, size_t len) {
 
   Client* c = find_client(dst);
   if (c == nullptr || c->state != ClientState::authorized) return false;
-  const bool ok = transmit_data_to(c->mac, src, ethertype, payload, payload_len,
-                                   c->tk, 0U, c->tx_pn, use_wpa2_, true,
-                                   data_rate_);
-  if (ok) stats_.data_tx++;
-  return ok;
+  if (!enqueue_unicast_frame(c->mac, eth_frame, len, c->ps_sleeping)) {
+    return false;
+  }
+  pump_tx(now_us_);
+  return true;
 }
 
 size_t WifiAp::recv_eth(uint8_t* out, size_t max_len) {

@@ -81,6 +81,13 @@ size_t format_current_status(char* out, size_t cap, void*) {
   g_stats.ws_clients = static_cast<uint32_t>(g_net.ws_client_count());
   g_stats.ws_rx = g_net.ws_rx_count();
   g_stats.ws_tx = g_net.ws_tx_count();
+  g_stats.wifi_pm_sleep = ws.pm_sleep_rx;
+  g_stats.wifi_pm_wake = ws.pm_wake_rx;
+  g_stats.wifi_ps_buf = ws.ps_buffered;
+  g_stats.wifi_ps_tx = ws.ps_flushed;
+  g_stats.wifi_tx_retries = ws.tx_retries;
+  g_stats.wifi_tx_retry_drops = ws.tx_retry_drops;
+  g_stats.wifi_tx_pmd = ws.last_tx_pmd;
   return format_status_json(g_cfg, g_dc_node.active_node_id(),
                             g_dc_node.active_bitrate(),
                             g_dc_node.allocations(),
@@ -321,7 +328,7 @@ int main() {
          tick_task});
   s.add({"can", 2, mucore::irq::prio_group_base, mucore::sched::Deadline::soft,
          can_task});
-  s.add({"net", 5, mucore::irq::prio_group_base + 1,
+  s.add({"net", 2, mucore::irq::prio_group_base + 1,
          mucore::sched::Deadline::soft, net_and_serial_task});
   s.start();
 

@@ -18,7 +18,7 @@ struct ApConfig {
   const char* passphrase = nullptr;  // nullptr or "" = open AP; 8..63 = WPA2-PSK
   uint8_t channel = 6U;
   uint16_t beacon_interval_tu = 100U;  // 102.4 ms
-  mucore::hal::WifiTxRate data_rate = mucore::hal::WifiTxRate::g_12m;
+  mucore::hal::WifiTxRate data_rate = mucore::hal::WifiTxRate::g_24m;
 };
 
 struct ApStats {
@@ -32,6 +32,13 @@ struct ApStats {
   uint32_t data_tx = 0;
   uint32_t decrypt_fail = 0;
   uint32_t replay_drop = 0;
+  uint32_t pm_sleep_rx = 0;
+  uint32_t pm_wake_rx = 0;
+  uint32_t ps_buffered = 0;
+  uint32_t ps_flushed = 0;
+  uint32_t tx_retries = 0;
+  uint32_t tx_retry_drops = 0;
+  uint32_t last_tx_pmd = 0;
 };
 
 class WifiAp {
@@ -39,6 +46,8 @@ class WifiAp {
   static constexpr size_t kMaxClients = 4U;
   static constexpr size_t kMaxEthFrameBytes = 1522U;
   static constexpr size_t kEthRxQueueDepth = 16U;
+  static constexpr size_t kPsQueueDepth = 16U;
+  static constexpr uint8_t kMaxTxRetries = 4U;
 
   explicit WifiAp(mucore::hal::WifiMac& mac,
                   mucore::wifi::crypto::Aes128BlockFn aes_fn = nullptr);
@@ -89,6 +98,8 @@ class WifiAp {
     uint8_t kek[16]{};
     uint8_t tk[16]{};
     bool ptk_installed = false;
+    bool ps_sleeping = false;
+    uint8_t ps_poll_credits = 0U;
     uint64_t tx_pn = 1ULL;
     uint64_t rx_pn[17]{};  // QoS TID 0..15 + non-QoS slot 16
   };
@@ -96,6 +107,28 @@ class WifiAp {
   struct EthSlot {
     uint16_t len = 0U;
     uint8_t data[kMaxEthFrameBytes]{};
+  };
+
+  struct PsFrame {
+    bool valid = false;
+    bool was_ps_buffered = false;
+    bool has_mpdu_seq = false;
+    uint16_t mpdu_seq = 0U;
+    uint64_t mpdu_pn = 0ULL;
+    uint8_t retries = 0U;
+    uint8_t dst_mac[6]{};
+    uint64_t enqueued_us = 0ULL;
+    uint16_t len = 0U;
+    uint8_t data[kMaxEthFrameBytes]{};
+  };
+
+  struct TxInFlight {
+    bool active = false;
+    bool cancelled = false;
+    size_t q_index = 0U;
+    uint32_t target_completed = 0U;
+    uint32_t fail_before = 0U;
+    uint64_t started_us = 0ULL;
   };
 
   Client* find_client(const uint8_t mac[6]);
@@ -125,11 +158,23 @@ class WifiAp {
   void handle_eapol(Client& c, const uint8_t* eapol, size_t eapol_len,
                     uint64_t now_us);
 
+  bool mac_tx(const uint8_t* mpdu, size_t len, mucore::hal::WifiTxRate rate,
+              bool wait_for_ack);
   bool transmit_data_to(const uint8_t addr1[6], const uint8_t src_mac[6],
                         uint16_t ethertype, const uint8_t* payload,
                         size_t payload_len, const uint8_t* tk_or_gtk,
                         uint8_t key_id, uint64_t& pn, bool encrypt,
-                        bool wait_for_ack, mucore::hal::WifiTxRate rate);
+                        bool wait_for_ack, mucore::hal::WifiTxRate rate,
+                        bool more_data = false, bool retry_flag = false,
+                        const uint16_t* explicit_seq = nullptr,
+                        const uint64_t* explicit_pn = nullptr);
+  bool enqueue_unicast_frame(const uint8_t dst_mac[6], const uint8_t* eth_frame,
+                             size_t len, bool ps_buffered);
+  size_t ps_count_for(const uint8_t mac[6]) const;
+  void remove_queue_index(size_t idx);
+  void pump_tx(uint64_t now_us);
+  void purge_ps_for(const uint8_t mac[6]);
+  void expire_ps_frames(uint64_t now_us);
 
   mucore::hal::WifiMac& mac_;
   mucore::wifi::crypto::Aes128BlockFn aes_fn_;
@@ -144,16 +189,21 @@ class WifiAp {
   uint64_t gtk_tx_pn_ = 1ULL;
   uint8_t channel_ = 6U;
   uint16_t beacon_interval_tu_ = 100U;
-  mucore::hal::WifiTxRate data_rate_ = mucore::hal::WifiTxRate::g_12m;
+  mucore::hal::WifiTxRate data_rate_ = mucore::hal::WifiTxRate::g_24m;
 
   uint16_t tx_seq_ = 0U;
   uint32_t rng_counter_ = 1U;
+  uint64_t now_us_ = 0ULL;
   uint64_t last_beacon_us_ = 0ULL;
   uint64_t last_phy_poll_us_ = 0ULL;
   uint64_t last_class3_deauth_us_ = 0ULL;
+  uint32_t mac_tx_submitted_ = 0U;
+  uint32_t last_mac_tx_fail_ = 0U;
+  TxInFlight inflight_{};
 
   Client clients_[kMaxClients]{};
   mucore::SpscRing<EthSlot, kEthRxQueueDepth> eth_rx_{};
+  PsFrame ps_q_[kPsQueueDepth]{};
   ApStats stats_{};
 
   uint8_t rx_mpdu_buf_[mucore::hal::WifiMac::max_mpdu_bytes]{};

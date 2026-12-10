@@ -170,19 +170,25 @@ void NetStack::poll(uint64_t now_us) {
   now_us_ = now_us;
   if (ap_ == nullptr) return;
 
-  ap_->poll(now_us);
+  // Run up to two RX-drain passes so bursty client ACKs / PS wakeups don't
+  // sit behind outgoing lwIP transmissions in WifiMac's RX ring.
+  for (int pass = 0; pass < 2; pass++) {
+    ap_->poll(now_us);
 
-  // Drain received Ethernet II frames from WifiAp into lwIP.
-  for (int i = 0; i < static_cast<int>(WifiAp::kEthRxQueueDepth); i++) {
-    const size_t n =
-        ap_->recv_eth(rx_eth_scratch_, sizeof(rx_eth_scratch_));
-    if (n == 0U) break;
-    struct pbuf* p = pbuf_alloc(PBUF_RAW, static_cast<u16_t>(n), PBUF_POOL);
-    if (p == nullptr) break;
-    if (pbuf_take(p, rx_eth_scratch_, static_cast<u16_t>(n)) != ERR_OK ||
-        netif_.input(p, &netif_) != ERR_OK) {
-      pbuf_free(p);
+    size_t delivered = 0U;
+    for (int i = 0; i < static_cast<int>(WifiAp::kEthRxQueueDepth); i++) {
+      const size_t n =
+          ap_->recv_eth(rx_eth_scratch_, sizeof(rx_eth_scratch_));
+      if (n == 0U) break;
+      delivered++;
+      struct pbuf* p = pbuf_alloc(PBUF_RAW, static_cast<u16_t>(n), PBUF_POOL);
+      if (p == nullptr) break;
+      if (pbuf_take(p, rx_eth_scratch_, static_cast<u16_t>(n)) != ERR_OK ||
+          netif_.input(p, &netif_) != ERR_OK) {
+        pbuf_free(p);
+      }
     }
+    if (delivered == 0U) break;
   }
 
   sys_check_timeouts();

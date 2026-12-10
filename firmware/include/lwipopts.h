@@ -45,12 +45,12 @@
 
 // Memory sizing (static pools, zero heap outside lwIP's fixed mem_ram arena)
 #define MEM_ALIGNMENT 4
-#define MEM_SIZE (24 * 1024)
-#define MEMP_NUM_PBUF 32
+#define MEM_SIZE (28 * 1024)
+#define MEMP_NUM_PBUF 40
 #define MEMP_NUM_UDP_PCB 6
 #define MEMP_NUM_TCP_PCB 10
 #define MEMP_NUM_TCP_PCB_LISTEN 2
-#define MEMP_NUM_TCP_SEG 28
+#define MEMP_NUM_TCP_SEG 36
 #define MEMP_NUM_IGMP_GROUP 4
 #define MEMP_NUM_SYS_TIMEOUT 12
 #define ARP_TABLE_SIZE 8
@@ -61,8 +61,8 @@
 // TCP tuning for fast zero-copy flash streaming of 112 KiB gzipped Web GUI
 #define TCP_MSS 1460
 #define TCP_WND (4 * TCP_MSS)
-#define TCP_SND_BUF (4 * TCP_MSS)
-#define TCP_SND_QUEUELEN 24
+#define TCP_SND_BUF (6 * TCP_MSS)
+#define TCP_SND_QUEUELEN 32
 #define TCP_LISTEN_BACKLOG 1
 #define TCP_DEFAULT_LISTEN_BACKLOG 6
 

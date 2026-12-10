@@ -153,7 +153,7 @@ err_t HttpWsServer::on_poll(void* arg, struct tcp_pcb*) {
   if (slot->mode == SlotMode::http_sending_asset) {
     slot->server->pump_asset_chunk(*slot);
     slot->idle_ticks++;
-    if (slot->idle_ticks >= 30U) {
+    if (slot->idle_ticks >= 120U) {
       slot->server->close_slot(*slot, true);
     }
     return ERR_OK;

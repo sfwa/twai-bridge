@@ -57,8 +57,13 @@ class MockWifiMac final : public mucore::hal::WifiMac {
   void set_scan_filter(bool, bool) override {}
 
   bool transmit(const uint8_t* mpdu, size_t len, mucore::hal::WifiTxRate,
-                bool) override {
+                bool wait_for_ack) override {
     if (!open_) return false;
+    if (wait_for_ack && fail_every_n > 0U && (++ack_tx_seq % fail_every_n) == 0U) {
+      tx_fail_++;
+      return true;
+    }
+    tx_done_++;
     if (peer != nullptr && peer->open_ && peer->channel_ == channel_) {
       peer->rx_q_.push_back(
           AirPacket{channel_, std::vector<uint8_t>(mpdu, mpdu + len)});
@@ -79,10 +84,17 @@ class MockWifiMac final : public mucore::hal::WifiMac {
     return n;
   }
 
+  uint32_t tx_done_count() const override { return tx_done_; }
+  uint32_t tx_fail_count() const override { return tx_fail_; }
+  uint32_t fail_every_n = 0U;
+  uint32_t ack_tx_seq = 0U;
+
  private:
   bool open_ = false;
   uint8_t channel_ = 1U;
   uint8_t mac_[6]{};
+  uint32_t tx_done_ = 0U;
+  uint32_t tx_fail_ = 0U;
   std::deque<AirPacket> rx_q_;
 };
 
@@ -542,7 +554,7 @@ int main() {
     size_t rx_segs = 0U;
     size_t ooo_segs = 0U;
     int last_prog = 0;
-    for (int iter = 0; iter < 2000 && !got_fin; iter++) {
+    for (int iter = 0; iter < 3000 && !got_fin; iter++) {
       pump(1);
       bool need_ack = false;
       int dup_acks_to_send = 0;
@@ -623,7 +635,12 @@ int main() {
   };
 
   run_http_get_test(45001U, 1460U, "MSS=1460");
-  run_http_get_test(45002U, 1448U, "MSS=1448");
+  // Simulate 25% hardware air TX failures (every 4th unicast TX fails):
+  // WifiAp L2 retry must recover every single frame with ZERO TCP OOO!
+  ap_hw.fail_every_n = 4U;
+  run_http_get_test(45002U, 1448U, "MSS=1448+25%L2Loss");
+  ap_hw.fail_every_n = 0U;
+  assert(ap.stats().tx_retries >= 15U && ap.stats().tx_retry_drops == 0U);
   run_http_get_test(45003U, 0U, "MSS=536");
 
   // 7) WebSocket GET /ws upgrade -> 101 + initial status JSON + client get_status

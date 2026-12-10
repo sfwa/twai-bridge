@@ -46,6 +46,13 @@ struct BridgeStats {
   uint32_t ws_clients = 0;
   uint32_t ws_rx = 0;
   uint32_t ws_tx = 0;
+  uint32_t wifi_pm_sleep = 0;
+  uint32_t wifi_pm_wake = 0;
+  uint32_t wifi_ps_buf = 0;
+  uint32_t wifi_ps_tx = 0;
+  uint32_t wifi_tx_retries = 0;
+  uint32_t wifi_tx_retry_drops = 0;
+  uint32_t wifi_tx_pmd = 0;
 };
 
 struct BridgeConfig {

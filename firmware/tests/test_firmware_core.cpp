@@ -67,6 +67,8 @@ struct AirPacket {
 class MockWifiMac final : public mucore::hal::WifiMac {
  public:
   MockWifiMac* peer = nullptr;
+  uint32_t fail_next_ack_tx = 0U;
+  mucore::hal::WifiTxRate last_tx_rate = mucore::hal::WifiTxRate::g_6m;
 
   bool open(const uint8_t mac_addr[6]) override {
     std::memcpy(mac_, mac_addr, 6U);
@@ -83,9 +85,15 @@ class MockWifiMac final : public mucore::hal::WifiMac {
   void set_bssid_filter(const uint8_t*, bool) override {}
   void set_scan_filter(bool, bool) override {}
 
-  bool transmit(const uint8_t* mpdu, size_t len, mucore::hal::WifiTxRate,
-                bool) override {
+  bool transmit(const uint8_t* mpdu, size_t len, mucore::hal::WifiTxRate rate,
+                bool wait_for_ack) override {
     if (!open_) return false;
+    last_tx_rate = rate;
+    if (wait_for_ack && fail_next_ack_tx > 0U) {
+      fail_next_ack_tx--;
+      tx_fail_++;
+      return true;
+    }
     tx_count_++;
     if (peer != nullptr && peer->open_ && peer->channel_ == channel_) {
       peer->rx_q_.push_back(
@@ -108,12 +116,14 @@ class MockWifiMac final : public mucore::hal::WifiMac {
   }
 
   uint32_t tx_done_count() const override { return tx_count_; }
+  uint32_t tx_fail_count() const override { return tx_fail_; }
 
  private:
   bool open_ = false;
   uint8_t channel_ = 1U;
   uint8_t mac_[6]{};
   uint32_t tx_count_ = 0U;
+  uint32_t tx_fail_ = 0U;
   std::deque<AirPacket> rx_q_;
 };
 
@@ -293,7 +303,7 @@ void test_bridge_config() {
   assert(!apply_config_json_patch(bad_pw, std::strlen(bad_pw), mac, loaded, ch));
 
   // Status JSON formatting
-  char js[1024]{};
+  char js[1792]{};
   AllocationEntry a{};
   a.node_id = 42U;
   for (uint8_t i = 0; i < 16U; i++) a.unique_id[i] = i;
@@ -382,6 +392,101 @@ void test_wifi_ap_wpa2_ccmp() {
   const size_t rx3 = sta.recv_eth(eth_rx, sizeof(eth_rx));
   assert(rx3 == 32U && std::memcmp(eth_rx, eth_tx, 32U) == 0);
 
+  // 3b) IEEE 802.11 Power Save (PM=1 buffering -> TIM AID bit -> PM=0 flush)
+  {
+    uint8_t null_pm1[24]{};
+    null_pm1[0] = 0x48U;  // Data, Subtype=4 (Null)
+    null_pm1[1] = 0x11U;  // ToDS=1, PM=1
+    std::memcpy(null_pm1 + 4U, ap_mac, 6U);
+    std::memcpy(null_pm1 + 10U, sta_mac, 6U);
+    std::memcpy(null_pm1 + 16U, ap_mac, 6U);
+    assert(sta_mac_hw.transmit(null_pm1, sizeof(null_pm1),
+                               mucore::hal::WifiTxRate::g_6m, false));
+    ap.poll(now + 3100ULL);
+    assert(ap.stats().pm_sleep_rx == 1U);
+
+    // Send 2 unicast frames while STA is sleeping -> must buffer, NOT transmit.
+    const uint32_t tx_before = ap.stats().data_tx;
+    std::memcpy(eth_tx, sta_mac, 6U);
+    std::memcpy(eth_tx + 6U, ap_mac, 6U);
+    std::memcpy(eth_tx + 14U, "PS-BUFFERED-PKT-1", 17U);
+    assert(ap.send_eth(eth_tx, 31U));
+    std::memcpy(eth_tx + 14U, "PS-BUFFERED-PKT-2", 17U);
+    assert(ap.send_eth(eth_tx, 31U));
+    assert(ap.stats().ps_buffered == 2U);
+    assert(ap.stats().data_tx == tx_before);
+
+    // Next Beacon must advertise AID=1 (bit 1 -> 0x02) in TIM IE (ID=5).
+    mucore::hal::WifiRxMeta meta{};
+    uint8_t bcn[256]{};
+    while (sta_mac_hw.receive(bcn, sizeof(bcn), meta) > 0U) {}
+    ap.poll(now + 120000ULL);
+    bool saw_tim_aid1 = false;
+    while (true) {
+      const size_t blen = sta_mac_hw.receive(bcn, sizeof(bcn), meta);
+      if (blen == 0U) break;
+      if (blen > 36U && bcn[0] == 0x80U) {
+        size_t p = 36U;
+        while (p + 2U <= blen) {
+          const uint8_t id = bcn[p];
+          const uint8_t ilen = bcn[p + 1U];
+          p += 2U;
+          if (p + ilen > blen) break;
+          if (id == 5U && ilen == 4U && (bcn[p + 3U] & 0x02U) != 0U) {
+            saw_tim_aid1 = true;
+          }
+          p += ilen;
+        }
+      }
+    }
+    assert(saw_tim_aid1);
+
+    // PS-Poll pulls exactly 1 buffered frame (with More Data set).
+    uint8_t ps_poll[16]{};
+    ps_poll[0] = 0xA4U;  // Control (1), Subtype=10 (PS-Poll)
+    ps_poll[2] = 0x01U;
+    ps_poll[3] = 0xC0U;
+    std::memcpy(ps_poll + 4U, ap_mac, 6U);
+    std::memcpy(ps_poll + 10U, sta_mac, 6U);
+    assert(sta_mac_hw.transmit(ps_poll, sizeof(ps_poll),
+                               mucore::hal::WifiTxRate::g_6m, false));
+    ap.poll(now + 121000ULL);
+    assert(ap.stats().ps_flushed == 1U);
+    sta.poll(now + 121000ULL);
+    assert(sta.recv_eth(eth_rx, sizeof(eth_rx)) == 31U);
+    assert(std::memcmp(eth_rx + 14U, "PS-BUFFERED-PKT-1", 17U) == 0);
+
+    // Null Data (PM=0) wakes STA and flushes the remaining buffered frame.
+    uint8_t null_pm0[24]{};
+    null_pm0[0] = 0x48U;
+    null_pm0[1] = 0x01U;  // ToDS=1, PM=0
+    std::memcpy(null_pm0 + 4U, ap_mac, 6U);
+    std::memcpy(null_pm0 + 10U, sta_mac, 6U);
+    std::memcpy(null_pm0 + 16U, ap_mac, 6U);
+    assert(sta_mac_hw.transmit(null_pm0, sizeof(null_pm0),
+                               mucore::hal::WifiTxRate::g_6m, false));
+    ap.poll(now + 122000ULL);
+    assert(ap.stats().pm_wake_rx == 1U);
+    assert(ap.stats().ps_flushed == 2U);
+    sta.poll(now + 122000ULL);
+    assert(sta.recv_eth(eth_rx, sizeof(eth_rx)) == 31U);
+    assert(std::memcmp(eth_rx + 14U, "PS-BUFFERED-PKT-2", 17U) == 0);
+
+    // 3c) L2 hardware TX failure triggers immediate Retry=1 + rate fallback
+    //     (24M -> 12M -> 6M) and delivers the exact frame without TCP loss!
+    ap_mac_hw.fail_next_ack_tx = 2U;  // Fail 24M and 12M attempts; 6M succeeds.
+    std::memcpy(eth_tx, sta_mac, 6U);
+    std::memcpy(eth_tx + 6U, ap_mac, 6U);
+    std::memcpy(eth_tx + 14U, "L2-RETRY-FALLBACK", 17U);
+    assert(ap.send_eth(eth_tx, 31U));
+    assert(ap.stats().tx_retries == 2U);
+    assert(ap.stats().tx_retry_drops == 0U);
+    assert(ap_mac_hw.last_tx_rate == mucore::hal::WifiTxRate::g_6m);
+    sta.poll(now + 123000ULL);
+    assert(sta.recv_eth(eth_rx, sizeof(eth_rx)) == 31U);
+    assert(std::memcmp(eth_rx + 14U, "L2-RETRY-FALLBACK", 17U) == 0);
+  }
+
   // 4) Live AP reconfigure deauths client cleanly
   ApConfig ap_cfg2 = ap_cfg;
   ap_cfg2.ssid = "twai-custom";
@@ -412,7 +517,7 @@ void test_wifi_ap_wpa2_ccmp() {
     assert(std::memcmp(drain + 4U, stale_sta, 6U) == 0);
     assert(drain[24] == 7U && drain[25] == 0U);  // Reason 7
   }
-  std::printf("  PASS  wifi_ap <-> mucore::WifiSta (WPA2-PSK 4-way, PTK & GTK CCMP, Class 3 Deauth)\n");
+  std::printf("  PASS  wifi_ap <-> mucore::WifiSta (WPA2-PSK 4-way, PTK & GTK CCMP, PS/TIM, Class 3 Deauth)\n");
 }
 
 // ---- Test 4: DhcpServerCore (10.65.82.128..192) ----
