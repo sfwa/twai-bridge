@@ -1,7 +1,15 @@
 /* SFWA TWAI-Bridge Web GUI application controller. */
 
 import {
+  BusUtilizationTracker,
+  CAN_EXT_8B_BITS,
+  formatUtilPair,
+  formatUtilPct,
+  maxCanFramesPerSec,
+} from './bus_util.js';
+import {
   CaptureStore,
+  DEFAULT_MAX_FRAMES,
   ReplayController,
   exportCaptureJson,
   exportCaptureNdjson,
@@ -267,6 +275,7 @@ async function boot() {
 
   const state = {
     localNodeId: 127,
+    connMode: 'disconnected',
     bridgeStatus: null,
     activeTab: 'monitor',
     monPaused: false,
@@ -305,11 +314,16 @@ async function boot() {
   let scheduleConfigSave = () => {};
   let preserveSavedBridgeForm = false;
 
-  const capture = new CaptureStore();
+  const savedConfig = loadConfigFromStorage();
+  const capture = new CaptureStore(null, {
+    maxFrames: savedConfig?.ui?.capture?.maxFrames ?? DEFAULT_MAX_FRAMES,
+  });
   const restored = capture.restore(wasm);
   if (restored > 0) {
     toast(`Restored ${restored} captured frames from localStorage`, 'ok');
   }
+
+  const busUtil = new BusUtilizationTracker();
 
   let transport;
   let proto;
@@ -770,10 +784,62 @@ async function boot() {
     expNodeMinCombo, expNodeMaxCombo, expNodeListCombo,
   ];
 
+  function getActiveCanBitrate() {
+    const st = state.bridgeStatus;
+    if (st) {
+      if (Number(st.can_bitrate_active) > 0) return Number(st.can_bitrate_active);
+      if (Number(st.can_bitrate) === 0) return 0; // autobaud scanning
+      if (Number(st.can_bitrate) > 0) return Number(st.can_bitrate);
+    }
+    const cfgBr = Number(cfgBitrateCombo.getValue());
+    return cfgBr > 0 ? cfgBr : 1000000;
+  }
+
+  function renderBusUtilization() {
+    const bitrate = getActiveCanBitrate();
+    const maxFps = maxCanFramesPerSec(bitrate);
+    const summary = busUtil.getSummary();
+    const wrap = $('meta-util-wrap');
+    if (wrap) {
+      if (bitrate > 0) {
+        wrap.title =
+          `Average / peak 1-second CAN bus utilization over last 1 / 2 / 5 min ` +
+          `(actual frames/s ÷ max ${Math.round(maxFps)} fps @ ${Math.round(bitrate / 1000)} kbps, ` +
+          `${CAN_EXT_8B_BITS} bits/frame). Observed: ${summary.totalSamples}s.`;
+      } else {
+        wrap.title = 'Bus utilization unavailable while TWAI autobaud is scanning for active bitrate';
+      }
+    }
+    const entries = [
+      ['meta-util-1m', '1 min', summary.m1],
+      ['meta-util-2m', '2 min', summary.m2],
+      ['meta-util-5m', '5 min', summary.m5],
+    ];
+    for (const [elId, label, w] of entries) {
+      const el = $(elId);
+      if (!el) continue;
+      el.textContent = formatUtilPair(w);
+      el.classList.toggle('util-warn', w.peakPct !== null && w.peakPct >= 60 && w.peakPct < 85);
+      el.classList.toggle('util-fail', w.peakPct !== null && w.peakPct >= 85);
+      if (w.sampleCount > 0) {
+        el.title =
+          `Last ${label} (${w.sampleCount}s observed): ` +
+          `avg ${formatUtilPct(w.avgPct)} (${w.avgFps.toFixed(1)} fps), ` +
+          `peak ${formatUtilPct(w.peakPct)} (${w.peakFps} fps)`;
+      } else {
+        el.title = bitrate > 0
+          ? `Last ${label}: waiting for first completed 1-second sample`
+          : `Last ${label}: waiting for active TWAI bitrate`;
+      }
+    }
+  }
+
   function ingestFrame(frame, { fromTx = false, fromReplay = false } = {}) {
+    const nowMs = Date.now();
     if (fromTx) state.txCount++;
     else state.rxCount++;
-    state.fpsWindow.push(Date.now());
+    state.fpsWindow.push(nowMs);
+    busUtil.recordFrame(nowMs, getActiveCanBitrate());
 
     const idInfo = decodeCanId(frame.canId);
     const typeDef = wasm.lookupByTransfer(idInfo.transferKind, idInfo.dtid);
@@ -846,6 +912,16 @@ async function boot() {
   /* ---- UI Helpers ---- */
 
   function updateConnectionUI({ mode, host }) {
+    const prevMode = state.connMode;
+    state.connMode = mode;
+    const isLive = mode === 'connected' || mode === 'serial' || mode === 'demo';
+    if (isLive && prevMode !== mode) {
+      busUtil.reset({ active: true });
+      renderBusUtilization();
+    } else if (!isLive) {
+      busUtil.setActive(false);
+    }
+
     const pill = $('conn-pill');
     const labels = {
       disconnected: ['disconnected', 'pill-skip'],
@@ -895,6 +971,7 @@ async function boot() {
       }
       state.dirtyBridge = true;
     }
+    renderBusUtilization();
   }
 
   /* ---- Tab 1: Bus Monitor & Dissector ---- */
@@ -1629,8 +1706,11 @@ async function boot() {
   function renderCapturePanel() {
     const st = capture.getStats();
     $('cnt-cap').textContent = String(st.frameCount);
-    $('meta-cap').textContent = `${st.frameCount} frames`;
+    $('meta-cap').textContent = `${st.frameCount} / ${st.maxFrames}`;
     $('cap-stat-frames').textContent = `${st.frameCount} / ${st.maxFrames}`;
+    if ($('cap-max-frames') && document.activeElement !== $('cap-max-frames')) {
+      $('cap-max-frames').value = String(st.maxFrames);
+    }
     $('cap-stat-dur').textContent = `${st.durationSec.toFixed(2)} s`;
     $('cap-stat-bytes').textContent = `${fmtBytes(st.persistedBytes)} / ${fmtBytes(st.budgetBytes)}`;
     $('cap-rec-pill').textContent = capture.recording ? 'recording' : 'paused';
@@ -1745,6 +1825,7 @@ async function boot() {
           value: state.injValue,
         },
         capture: {
+          maxFrames: capture.maxFrames,
           autoPersist: $('chk-cap-auto').checked,
           exportFilters: {
             startSec: $('exp-start').value,
@@ -1894,6 +1975,8 @@ async function boot() {
 
       // Capture & Replay
       const cap = cfg.ui.capture;
+      capture.setMaxFrames(cap.maxFrames);
+      if ($('cap-max-frames')) $('cap-max-frames').value = String(capture.maxFrames);
       $('chk-cap-auto').checked = cap.autoPersist;
       capture.autoPersist = cap.autoPersist;
       const ef = cap.exportFilters;
@@ -2359,14 +2442,37 @@ async function boot() {
   });
 
   // Capture & Replay controls
+  const applyCaptureMaxFrames = () => {
+    const inp = $('cap-max-frames');
+    if (!inp) return;
+    const beforeCount = capture.count;
+    const applied = capture.setMaxFrames(inp.value);
+    inp.value = String(applied);
+    renderCapturePanel();
+    scheduleConfigSave();
+    const trimmed = beforeCount - capture.count;
+    if (trimmed > 0) {
+      toast(`Capture buffer resized to ${applied} frames (trimmed ${trimmed} oldest)`, 'info');
+    }
+  };
+  if ($('cap-max-frames')) {
+    $('cap-max-frames').addEventListener('change', applyCaptureMaxFrames);
+    $('cap-max-frames').addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') applyCaptureMaxFrames();
+    });
+  }
   $('btn-cap-toggle').addEventListener('click', () => {
     capture.recording = !capture.recording;
     renderCapturePanel();
   });
   $('btn-cap-save-now').addEventListener('click', () => {
-    const b = capture.persist('sfwa');
+    const b = capture.persist('sfwa', { force: true });
+    const st = capture.getStats();
     renderCapturePanel();
-    toast(`Persisted ${capture.frames.length} frames (${fmtBytes(b)}) to localStorage`, 'ok');
+    const countTxt = st.persistedFrames < st.frameCount
+      ? `newest ${st.persistedFrames} / ${st.frameCount} frames`
+      : `${st.persistedFrames} frames`;
+    toast(`Persisted ${countTxt} (${fmtBytes(b)}) to localStorage`, 'ok');
   });
   $('btn-cap-clear').addEventListener('click', () => {
     capture.clear();
@@ -2461,6 +2567,7 @@ async function boot() {
     const now = Date.now();
     wasm.tick(now * 1000);
     proto.tick(now);
+    busUtil.tick(now, getActiveCanBitrate());
 
     while (state.fpsWindow.length && (now - state.fpsWindow[0]) > 1000) {
       state.fpsWindow.shift();
@@ -2469,10 +2576,11 @@ async function boot() {
     $('meta-rxtx').textContent = `${state.rxCount} / ${state.txCount}`;
     $('meta-xfers').textContent = String(state.transferCount);
     $('meta-fps').textContent = `${fps.toFixed(1)} FPS`;
-    $('meta-cap').textContent = `${capture.frames.length} frames`;
-    $('cnt-cap').textContent = String(capture.frames.length);
+    $('meta-cap').textContent = `${capture.count} / ${capture.maxFrames}`;
+    $('cnt-cap').textContent = String(capture.count);
     $('cnt-logs').textContent = String(proto.logs.length);
     $('cnt-nodes').textContent = String(Array.from(proto.nodes.values()).filter((n) => n.online).length);
+    renderBusUtilization();
 
     if (state.dirtyMonitor && state.activeTab === 'monitor') {
       state.dirtyMonitor = false;
@@ -2516,7 +2624,6 @@ async function boot() {
   });
 
   // Restore saved UI & bridge configuration from localStorage (or initialize & persist defaults)
-  const savedConfig = loadConfigFromStorage();
   if (savedConfig) {
     preserveSavedBridgeForm = true;
     applyConfig(savedConfig);
@@ -2531,6 +2638,7 @@ async function boot() {
     renderCapturePanel();
     persistConfigNow();
   }
+  renderBusUtilization();
   drawFpsSparkline();
 
   const params = new URLSearchParams(window.location.search);
@@ -2541,7 +2649,7 @@ async function boot() {
   }
 
   window.__TWAI_APP__ = {
-    wasm, state, proto, capture, replay, transport, plotter,
+    wasm, state, proto, capture, busUtil, replay, transport, plotter,
     collectCurrentConfig, applyConfig, persistConfigNow,
     combos: {
       fltDirCombo, fltKindCombo, fltNodeCombo, fltTypeCombo,

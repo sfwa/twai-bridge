@@ -25,6 +25,7 @@ WEB = ROOT / "web"
 MODULE_ORDER = (
     "wasm_bridge.js",
     "capture.js",
+    "bus_util.js",
     "protocol.js",
     "transport.js",
     "combobox.js",

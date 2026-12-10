@@ -9,7 +9,15 @@ import { bytesToHex, decodeCanId, hexToBytes } from './wasm_bridge.js';
 export const CAPTURE_FORMAT = 'twai-bridge-capture-v1';
 export const STORAGE_KEY = 'sfwa.twai_bridge.capture.v1';
 export const DEFAULT_MAX_FRAMES = 5000;
+export const MIN_MAX_FRAMES = 100;
+export const MAX_MAX_FRAMES = 500000;
 export const DEFAULT_STORAGE_BUDGET_BYTES = 1800000; // ~1.8 MB safe across browsers
+
+export function clampMaxFrames(val, fallback = DEFAULT_MAX_FRAMES) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(MIN_MAX_FRAMES, Math.min(MAX_MAX_FRAMES, Math.trunc(n)));
+}
 
 export function frameToRecord(frame, baseTsUs = 0n) {
   const tsUs = typeof frame.timestampUs === 'bigint'
@@ -240,28 +248,68 @@ export function parseCaptureVector(text, wasm = null) {
 export class CaptureStore {
   constructor(storage = null, { maxFrames = DEFAULT_MAX_FRAMES, budgetBytes = DEFAULT_STORAGE_BUDGET_BYTES } = {}) {
     this.storage = storage || (typeof globalThis.localStorage !== 'undefined' ? globalThis.localStorage : null);
-    this.maxFrames = maxFrames;
+    this.maxFrames = clampMaxFrames(maxFrames, DEFAULT_MAX_FRAMES);
     this.budgetBytes = budgetBytes;
-    this.frames = [];
+    this._buf = [];
+    this._head = 0;
     this.recording = true;
     this.autoPersist = true;
     this._dirty = false;
     this._lastPersistBytes = 0;
+    this._lastPersistCount = 0;
+  }
+
+  get count() {
+    return this._buf.length - this._head;
+  }
+
+  get frames() {
+    if (this._head > 0) {
+      this._buf = this._buf.slice(this._head);
+      this._head = 0;
+    }
+    return this._buf;
+  }
+
+  set frames(arr) {
+    this._buf = Array.isArray(arr) ? arr : [];
+    this._head = 0;
+  }
+
+  setMaxFrames(nextMax) {
+    const clamped = clampMaxFrames(nextMax, this.maxFrames);
+    this.maxFrames = clamped;
+    const excess = this.count - this.maxFrames;
+    if (excess > 0) {
+      this._head += excess;
+      if (this._head >= 1024 || this._head >= this._buf.length) {
+        this._buf = this._buf.slice(this._head);
+        this._head = 0;
+      }
+      this._dirty = true;
+    }
+    return this.maxFrames;
   }
 
   append(frame) {
     if (!this.recording) return;
-    this.frames.push(frame);
-    if (this.frames.length > this.maxFrames) {
-      this.frames.splice(0, this.frames.length - this.maxFrames);
+    this._buf.push(frame);
+    if (this.count > this.maxFrames) {
+      this._head += this.count - this.maxFrames;
+      if (this._head >= 2048 && this._head >= this.maxFrames) {
+        this._buf = this._buf.slice(this._head);
+        this._head = 0;
+      }
     }
     this._dirty = true;
   }
 
   clear() {
-    this.frames = [];
+    this._buf = [];
+    this._head = 0;
     this._dirty = false;
     this._lastPersistBytes = 0;
+    this._lastPersistCount = 0;
     if (this.storage) {
       try {
         this.storage.removeItem(STORAGE_KEY);
@@ -271,48 +319,66 @@ export class CaptureStore {
     }
   }
 
-  persist(codecName = 'sfwa') {
-    if (!this.storage || !this.autoPersist || !this._dirty) return this._lastPersistBytes;
-    const baseTs = this.frames.length ? this.frames[0].timestampUs : 0n;
-    // Trim oldest frames if serialized payload would exceed safe localStorage budget.
-    let startIdx = 0;
-    let payload = '';
-    while (startIdx <= this.frames.length) {
-      const slice = this.frames.slice(startIdx);
-      const header = JSON.stringify({
-        format: CAPTURE_FORMAT,
-        version: 1,
-        saved_at: new Date().toISOString(),
-        codec: codecName,
-        frame_count: slice.length,
-      });
-      const lines = [header];
-      for (const f of slice) {
-        lines.push(JSON.stringify(frameToRecord(f, baseTs)));
-      }
-      payload = lines.join('\n');
-      if (payload.length <= this.budgetBytes || slice.length === 0) {
+  persist(codecName = 'sfwa', { force = false } = {}) {
+    if (!this.storage) return this._lastPersistBytes;
+    if (!force && (!this.autoPersist || !this._dirty)) return this._lastPersistBytes;
+    const total = this.count;
+    const savedAt = new Date().toISOString();
+    const headerReserve = 160;
+    let startIdx = this._buf.length;
+    let estBytes = headerReserve;
+
+    // Walk backwards from newest frame so large RAM buffers (e.g. 100k+ frames)
+    // only inspect the newest tail that fits inside localStorage budgetBytes.
+    for (let i = this._buf.length - 1; i >= this._head; i--) {
+      const lineLen = JSON.stringify(frameToRecord(this._buf[i], 0n)).length + 1;
+      if (estBytes + lineLen > this.budgetBytes && startIdx < this._buf.length) {
         break;
       }
-      startIdx += Math.max(1, Math.ceil(slice.length * 0.25));
+      if (estBytes + lineLen > this.budgetBytes) {
+        break;
+      }
+      estBytes += lineLen;
+      startIdx = i;
     }
+
+    const sliceCount = this._buf.length - startIdx;
+    const baseTs = sliceCount > 0 ? this._buf[startIdx].timestampUs : 0n;
+    const header = JSON.stringify({
+      format: CAPTURE_FORMAT,
+      version: 1,
+      saved_at: savedAt,
+      codec: codecName,
+      frame_count: sliceCount,
+    });
+    const lines = [header];
+    for (let i = startIdx; i < this._buf.length; i++) {
+      lines.push(JSON.stringify(frameToRecord(this._buf[i], baseTs)));
+    }
+    const payload = lines.join('\n');
+
     try {
       this.storage.setItem(STORAGE_KEY, payload);
       this._lastPersistBytes = payload.length;
+      this._lastPersistCount = sliceCount;
       this._dirty = false;
     } catch {
-      // If browser quota is tighter than budgetBytes, retry with half the frames once.
-      if (this.frames.length > 64) {
-        this.frames = this.frames.slice(Math.floor(this.frames.length / 2));
-        this._dirty = true;
+      // If browser quota is tighter than budgetBytes, retry once with the newest half
+      // of the persist slice without discarding in-RAM frames.
+      if (sliceCount > 64) {
+        const halfStart = startIdx + Math.floor(sliceCount / 2);
+        const halfSlice = this._buf.slice(halfStart);
         try {
-          const compact = exportCaptureNdjson(this.frames, { codec: codecName });
+          const compact = exportCaptureNdjson(halfSlice, { codec: codecName });
           this.storage.setItem(STORAGE_KEY, compact);
           this._lastPersistBytes = compact.length;
+          this._lastPersistCount = halfSlice.length;
           this._dirty = false;
         } catch {
-          // Keep frames in RAM even if localStorage is unavailable.
+          // Keep all frames in RAM even if localStorage is unavailable or full.
         }
+      } else if (total === 0) {
+        this._dirty = false;
       }
     }
     return this._lastPersistBytes;
@@ -324,22 +390,26 @@ export class CaptureStore {
       const raw = this.storage.getItem(STORAGE_KEY);
       if (!raw) return 0;
       const parsed = parseCaptureVector(raw, wasm);
-      this.frames = parsed.frames.slice(-this.maxFrames);
+      this._buf = parsed.frames.slice(-this.maxFrames);
+      this._head = 0;
       this._lastPersistBytes = raw.length;
+      this._lastPersistCount = this.count;
       this._dirty = false;
-      return this.frames.length;
+      return this.count;
     } catch {
       return 0;
     }
   }
 
   getStats() {
-    const durationSec = this.frames.length >= 2
-      ? Number(this.frames[this.frames.length - 1].timestampUs - this.frames[0].timestampUs) / 1e6
+    const frameCount = this.count;
+    const durationSec = frameCount >= 2
+      ? Number(this._buf[this._buf.length - 1].timestampUs - this._buf[this._head].timestampUs) / 1e6
       : 0;
     return {
-      frameCount: this.frames.length,
+      frameCount,
       maxFrames: this.maxFrames,
+      persistedFrames: this._lastPersistCount,
       persistedBytes: this._lastPersistBytes,
       budgetBytes: this.budgetBytes,
       durationSec,

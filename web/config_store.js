@@ -1,5 +1,11 @@
 /* UI & Bridge configuration persistence (localStorage + JSON export/import). */
 
+import {
+  DEFAULT_MAX_FRAMES,
+  MAX_MAX_FRAMES,
+  MIN_MAX_FRAMES,
+} from './capture.js';
+
 export const CONFIG_FORMAT = 'twai-bridge-config-v1';
 export const CONFIG_STORAGE_KEY = 'twai_bridge_config_v1';
 
@@ -127,6 +133,7 @@ export function normalizeConfig(raw) {
         value: inj.value !== undefined ? inj.value : null,
       },
       capture: {
+        maxFrames: clampInt(cap.maxFrames, MIN_MAX_FRAMES, MAX_MAX_FRAMES, DEFAULT_MAX_FRAMES),
         autoPersist: cap.autoPersist !== false,
         exportFilters: {
           startSec: exp.startSec !== undefined && exp.startSec !== null ? String(exp.startSec) : '',

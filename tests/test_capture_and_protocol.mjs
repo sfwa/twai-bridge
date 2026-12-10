@@ -5,7 +5,17 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 
 import {
+  BusUtilizationTracker,
+  CAN_EXT_8B_BITS,
+  calcFrameUtilizationPct,
+  formatUtilPair,
+  formatUtilPct,
+  maxCanFramesPerSec,
+} from '../web/bus_util.js';
+import {
   CaptureStore,
+  MAX_MAX_FRAMES,
+  MIN_MAX_FRAMES,
   exportCaptureJson,
   exportCaptureNdjson,
   filterCapturedFrames,
@@ -293,6 +303,7 @@ await test('config_store persists UI and bridge configuration to localStorage an
       activeTab: 'plotter',
       monitor: { view: 'transfers', dir: 'rx', kind: 'message', nodes: '18,42', types: ['uavcan.protocol.NodeStatus'], autoScroll: false },
       logs: { nodes: '42', level: '2', text: 'pitot' },
+      capture: { maxFrames: 25000, autoPersist: false },
       plotter: {
         charts: [
           {
@@ -320,6 +331,8 @@ await test('config_store persists UI and bridge configuration to localStorage an
   assert.equal(loaded.bridge.can_bitrate, 500000);
   assert.equal(loaded.ui.activeTab, 'plotter');
   assert.equal(loaded.ui.monitor.autoScroll, false);
+  assert.equal(loaded.ui.capture.maxFrames, 25000);
+  assert.equal(loaded.ui.capture.autoPersist, false);
   assert.equal(loaded.ui.plotter.charts.length, 1);
   assert.equal(loaded.ui.plotter.charts[0].xAxis.mode, 'field');
   assert.deepEqual(loaded.ui.plotter.charts[0].xScale, { mode: 'fixed', min: 95000, max: 105000 });
@@ -343,8 +356,112 @@ await test('config_store persists UI and bridge configuration to localStorage an
   }));
   assert.equal(autoAlloc.bridge.can_bitrate, 1000000);
 
+  // Capture maxFrames clamping in config_store
+  const clampedCap = parseConfigJson(JSON.stringify({
+    ui: { capture: { maxFrames: 12 } },
+  }));
+  assert.equal(clampedCap.ui.capture.maxFrames, MIN_MAX_FRAMES);
+  const clampedCapHi = parseConfigJson(JSON.stringify({
+    ui: { capture: { maxFrames: 9_999_999 } },
+  }));
+  assert.equal(clampedCapHi.ui.capture.maxFrames, MAX_MAX_FRAMES);
+
   clearConfigStorage(storage);
   assert.equal(loadConfigFromStorage(storage), null);
+});
+
+await test('CaptureStore supports runtime-configurable buffer sizing and trims oldest frames cleanly', () => {
+  const storage = new MemoryStorage();
+  const store = new CaptureStore(storage, { maxFrames: 200, budgetBytes: 200000 });
+  assert.equal(store.maxFrames, 200);
+
+  for (let i = 0; i < 250; i++) {
+    store.append({
+      timestampUs: BigInt(1_000_000 + i * 1000),
+      canId: 0x1801552A,
+      extended: true,
+      canfd: false,
+      dir: 'rx',
+      iface: 0,
+      data: new Uint8Array([i & 0xFF, 0, 0, 0, 0, 0, 0, 0xC0]),
+    });
+  }
+  assert.equal(store.count, 200);
+  assert.equal(store.frames[0].data[0], 50);
+  assert.equal(store.frames[199].data[0], 249);
+
+  // Shrink below current count -> keeps newest 120
+  assert.equal(store.setMaxFrames(120), 120);
+  assert.equal(store.count, 120);
+  assert.equal(store.frames[0].data[0], 130);
+  assert.equal(store.frames[119].data[0], 249);
+
+  // Out-of-range clamps to [MIN_MAX_FRAMES, MAX_MAX_FRAMES]
+  assert.equal(store.setMaxFrames(5), MIN_MAX_FRAMES);
+  assert.equal(store.count, MIN_MAX_FRAMES);
+  assert.equal(store.setMaxFrames(10_000_000), MAX_MAX_FRAMES);
+  assert.equal(store.maxFrames, MAX_MAX_FRAMES);
+});
+
+await test('BusUtilizationTracker computes 1-sec frame utilization avg and peak across 1/2/5 minute windows', () => {
+  const max1m = maxCanFramesPerSec(1_000_000);
+  assert.ok(Math.abs(max1m - (1_000_000 / CAN_EXT_8B_BITS)) < 1e-6);
+  assert.equal(maxCanFramesPerSec(0), 0);
+  assert.equal(calcFrameUtilizationPct(100, 0), null);
+  assert.ok(Math.abs(calcFrameUtilizationPct(max1m / 2, 1_000_000) - 50) < 1e-6);
+  // 500 kbps doubles utilization for identical frame count
+  assert.ok(Math.abs(calcFrameUtilizationPct(max1m / 4, 500_000) - 50) < 1e-6);
+
+  const tracker = new BusUtilizationTracker();
+  const baseMs = 1_700_000_000_000; // aligned on whole second
+  tracker.reset({ active: true });
+
+  // Helper to inject N frames in a given second offset
+  const pushSec = (secOffset, count, bitrate = 1_000_000) => {
+    const t = baseMs + secOffset * 1000 + 10;
+    if (count === 0) {
+      tracker.tick(t, bitrate);
+    } else {
+      for (let i = 0; i < count; i++) tracker.recordFrame(t, bitrate);
+    }
+  };
+
+  // Second 10 (in 5m window only): ~50% peak (3817 frames @ 1 Mbps)
+  pushSec(0, 0);
+  pushSec(10, 3817);
+  // Second 200 (in 2m & 5m windows): ~25% peak (1908 frames @ 1 Mbps)
+  pushSec(200, 1908);
+  // Seconds 240..299 (last 1m): steady ~10% (763 frames/sec @ 1 Mbps)
+  for (let s = 240; s < 300; s++) {
+    pushSec(s, 763);
+  }
+  // Roll over second 299 -> completed 300 samples [0..299]
+  tracker.tick(baseMs + 300 * 1000, 1_000_000);
+
+  const sum = tracker.getSummary();
+  assert.equal(sum.totalSamples, 300);
+  assert.equal(sum.m1.sampleCount, 60);
+  assert.equal(sum.m2.sampleCount, 120);
+  assert.equal(sum.m5.sampleCount, 300);
+
+  const pct10 = calcFrameUtilizationPct(763, 1_000_000);
+  const pct25 = calcFrameUtilizationPct(1908, 1_000_000);
+  const pct50 = calcFrameUtilizationPct(3817, 1_000_000);
+
+  assert.ok(Math.abs(sum.m1.avgPct - pct10) < 1e-6);
+  assert.ok(Math.abs(sum.m1.peakPct - pct10) < 1e-6);
+  assert.ok(Math.abs(sum.m2.peakPct - pct25) < 1e-6);
+  assert.ok(Math.abs(sum.m2.avgPct - ((60 * pct10 + pct25) / 120)) < 1e-6);
+  assert.ok(Math.abs(sum.m5.peakPct - pct50) < 1e-6);
+  assert.ok(Math.abs(sum.m5.avgPct - ((60 * pct10 + pct25 + pct50) / 300)) < 1e-6);
+
+  assert.equal(formatUtilPct(null), '—');
+  assert.equal(formatUtilPct(0), '0.0%');
+  assert.equal(formatUtilPct(0.013), '0.01%');
+  assert.equal(formatUtilPct(12.34), '12.3%');
+  assert.equal(formatUtilPct(100), '100%');
+  assert.equal(formatUtilPair(sum.m1), '10.0/10.0%');
+  assert.equal(formatUtilPair({ sampleCount: 0, avgPct: null, peakPct: null }), '—');
 });
 
 await test('COBS WebSerial framing round-trips zero-heavy binary envelopes and JSON control frames across split chunks', () => {
@@ -374,6 +491,10 @@ await test('bundled dist/index.html inline JS parses cleanly, has zero native se
   const html = fs.readFileSync(path.join(ROOT, 'dist', 'index.html'), 'utf8');
   assert.ok(html.includes('window.__TWAI_WASM_B64__='));
   assert.ok(html.includes('#FF8000'));
+  assert.ok(html.includes('id="cap-max-frames"'));
+  assert.ok(html.includes('id="meta-util-1m"'));
+  assert.ok(html.includes('id="meta-util-2m"'));
+  assert.ok(html.includes('id="meta-util-5m"'));
   assert.ok(!/<select[\s>]/i.test(html), 'bundled HTML should not contain raw native <select> elements');
   const m = html.match(/<script>([\s\S]*)<\/script>/);
   assert.ok(m, 'inline <script> block must exist');

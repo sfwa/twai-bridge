@@ -52,7 +52,15 @@
       <span>RX/TX: <strong id="meta-rxtx">0 / 0</strong></span>
       <span>Transfers: <strong id="meta-xfers">0</strong></span>
       <span>Rate: <strong id="meta-fps">0.0 FPS</strong></span>
-      <span>Captured: <strong id="meta-cap">0 frames</strong></span>
+      <span class="meta-util" id="meta-util-wrap" title="Average / peak 1-second CAN bus utilization (actual vs max frames/s)">
+        <span>Bus Util (avg/pk):</span>
+        <span class="meta-util-win">1m <strong id="meta-util-1m">—</strong></span>
+        <span class="meta-util-sep">·</span>
+        <span class="meta-util-win">2m <strong id="meta-util-2m">—</strong></span>
+        <span class="meta-util-sep">·</span>
+        <span class="meta-util-win">5m <strong id="meta-util-5m">—</strong></span>
+      </span>
+      <span>Captured: <strong id="meta-cap">0 / 5000</strong></span>
     </div>
     <canvas id="fps-spark" class="sparkline" width="300" height="52" title="Bus frame rate (frames/sec)"></canvas>
   </div>
@@ -444,7 +452,12 @@
           <li><span class="k">localStorage Footprint</span><span class="v" id="cap-stat-bytes">0 B</span></li>
         </ul>
 
-        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <div class="capture-controls">
+          <label class="toolbar-field" for="cap-max-frames">
+            <span>Buffer Size</span>
+            <input type="number" id="cap-max-frames" class="mono" min="100" max="500000" step="500" value="5000" style="width:96px" title="Maximum frames retained in the UI capture buffer (100–500,000 frames; localStorage persists the newest ~1.8 MiB)">
+            <span>frames</span>
+          </label>
           <button class="btn btn-sm" id="btn-cap-toggle">Pause Recording</button>
           <button class="btn btn-sm" id="btn-cap-save-now">Persist Now</button>
           <button class="btn btn-sm btn-danger" id="btn-cap-clear">Clear Storage</button>

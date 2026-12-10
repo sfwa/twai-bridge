@@ -198,6 +198,34 @@ header.topbar {
   align-items: center;
   flex-wrap: wrap;
   gap: 8px 18px;
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.meta-util {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.meta-util-win {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  white-space: nowrap;
+}
+
+.meta-util-sep {
+  opacity: 0.55;
+}
+
+.meta-bar strong.util-warn {
+  color: var(--warn);
+}
+
+.meta-bar strong.util-fail {
+  color: var(--fail);
 }
 
 .meta-bar strong {
@@ -582,6 +610,13 @@ table.data-table td .combo .combo-input {
   color: var(--muted);
 }
 
+.capture-controls {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
 .toolbar-actions-right {
   margin-left: auto;
   display: inline-flex;
@@ -853,6 +888,7 @@ canvas.sparkline {
   display: block;
   width: 150px;
   height: 26px;
+  flex: 0 0 auto;
 }
 
 canvas.plot-canvas {

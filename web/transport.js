@@ -445,6 +445,10 @@ export class BridgeTransport {
         if (this.demo.bridgeConfig.node_mode === 'allocator' && Number(this.demo.bridgeConfig.can_bitrate) === 0) {
           this.demo.bridgeConfig.can_bitrate = 1000000;
         }
+        this.demo.bridgeConfig.can_bitrate_active =
+          Number(this.demo.bridgeConfig.can_bitrate) === 0
+            ? 1000000
+            : Number(this.demo.bridgeConfig.can_bitrate) || 1000000;
         if (obj.node_mode === 'static' || obj.node_mode === 'allocator') {
           this.demo.bridgeConfig.node_id = Number(obj.static_node_id) || 127;
         } else if (obj.node_mode === 'dynamic') {
