@@ -98,8 +98,24 @@ def format_web_assets_header(gz_bytes: bytes, etag: str, raw_len: int, wasm_len:
     return "\n".join(lines)
 
 
+def read_header_version() -> str | None:
+    hdr = ROOT / "firmware" / "include" / "version.hpp"
+    if not hdr.is_file():
+        return None
+    m = re.search(
+        r'^#define\s+TWAI_BRIDGE_VERSION_STRING\s+"([^"]+)"',
+        hdr.read_text(encoding="utf-8"),
+        re.M,
+    )
+    return m.group(1) if m else None
+
+
 def detect_build_meta(version_override: str | None = None) -> dict[str, str]:
     version = version_override or os.environ.get("TWAI_VERSION")
+    if not version:
+        hdr_ver = read_header_version()
+        if hdr_ver:
+            version = f"v{hdr_ver}"
     if not version:
         try:
             tag = subprocess.check_output(
@@ -112,7 +128,7 @@ def detect_build_meta(version_override: str | None = None) -> dict[str, str]:
         except Exception:
             version = None
     if not version:
-        version = "v0.1.0"
+        version = "v0.1.0-dev"
 
     dsdl_commit = "a63c1cb6dc49d3950797f4eb61661f8f9677c0c2"
     prov = ROOT / "third_party" / "PROVENANCE.md"

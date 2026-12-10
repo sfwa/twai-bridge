@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+type: software
+message: "If you use this software, please cite it using the metadata from this file."
+title: "SFWA TWAI-Bridge"
+version: "0.1.0-dev"
+abstract: >-
+  Bare-metal ESP32-C3 (RV32IMC) DroneCAN / Wi-Fi / USB WebSerial bridge
+  firmware built on mucore, lwIP, and sfwa-dronecan, paired with an embedded,
+  pre-compressed WebAssembly DroneCAN bus analyzer, plotter, and firmware
+  update GUI.
+authors:
+  - family-names: "Dyer"
+    given-names: "Ben"
+repository-code: "https://github.com/sfwa/twai-bridge"
+url: "https://twai-bridge.e76.ch"
+license: MIT
+keywords:
+  - dronecan
+  - uavcan
+  - can-bus
+  - esp32-c3
+  - bare-metal
+  - embedded
+  - firmware
+  - lwip
+  - webassembly
+  - webserial
+  - uav
+  - avionics

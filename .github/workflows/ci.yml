@@ -1,0 +1,183 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MUCORE_REPO: https://github.com/thiemar/mucore.git
+  MUCORE_REF: feat/esp32c3-hal-and-wifi
+  LWIP_REPO: https://github.com/lwip-tcpip/lwip.git
+  LWIP_TAG: STABLE-2_2_0_RELEASE
+  ESP_TOOLCHAIN_VER: esp-15.2.0_20251204
+
+jobs:
+  version:
+    name: Version header, CITATION.cff, CHANGELOG, and tag agree
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify version synchronization across manifests and tag
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+
+          hdr = open("firmware/include/version.hpp", encoding="utf-8").read()
+          parts = {}
+          for k in ("MAJOR", "MINOR", "PATCH"):
+              m = re.search(rf"^#define\s+TWAI_BRIDGE_VERSION_{k}\s+(\d+)\s*$", hdr, re.M)
+              if not m:
+                  sys.exit(f"Missing TWAI_BRIDGE_VERSION_{k} in firmware/include/version.hpp")
+              parts[k] = m.group(1)
+          for k in ("PRERELEASE", "STRING"):
+              m = re.search(rf'^#define\s+TWAI_BRIDGE_VERSION_{k}\s+"([^"]*)"\s*$', hdr, re.M)
+              if not m:
+                  sys.exit(f"Missing TWAI_BRIDGE_VERSION_{k} in firmware/include/version.hpp")
+              parts[k] = m.group(1)
+
+          expected = f"{parts['MAJOR']}.{parts['MINOR']}.{parts['PATCH']}"
+          if parts["PRERELEASE"]:
+              expected = f"{expected}-{parts['PRERELEASE']}"
+          if parts["STRING"] != expected:
+              sys.exit(f"TWAI_BRIDGE_VERSION_STRING={parts['STRING']!r} != {expected!r}")
+
+          cff = open("CITATION.cff", encoding="utf-8").read()
+          m = re.search(r'^version:\s*["\']?([^"\'\s#]+)["\']?', cff, re.M)
+          if not m or m.group(1) != expected:
+              sys.exit(f"CITATION.cff version {m.group(1) if m else None!r} != {expected!r}")
+
+          if os.environ.get("GITHUB_REF_TYPE") == "tag":
+              tag = os.environ.get("GITHUB_REF_NAME", "")
+              if tag != f"v{expected}":
+                  sys.exit(f"Git tag {tag!r} does not match TWAI_BRIDGE_VERSION_STRING 'v{expected}'")
+              changelog = open("CHANGELOG.md", encoding="utf-8").read()
+              heading = f"## [{expected}]"
+              if not any(line.startswith(heading) for line in changelog.splitlines()):
+                  sys.exit(f"CHANGELOG.md has no section starting with {heading!r}")
+
+          print(f"Verified unified TWAI-Bridge version: {expected}")
+          PY
+
+  web-and-wasm:
+    name: Build WASM + Web GUI and run JS/WASM tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install clang and lld for wasm32 build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Build WASM and pre-compressed Web GUI bundle
+        run: python3 tools/build_web.py
+
+      - name: Run WebAssembly codec, capture, protocol, and plotter tests
+        run: |
+          node tests/test_wasm_codecs.mjs
+          node tests/test_capture_and_protocol.mjs
+
+      - name: Upload bundled web assets for firmware job
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: dist/
+          retention-days: 7
+
+  host-tests:
+    name: C++17 firmware host unit & lwIP integration tests (ASan + UBSan)
+    needs: web-and-wasm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: dist
+
+      - name: Fetch mucore and lwIP 2.2.0
+        run: |
+          git clone --depth 1 --branch "${MUCORE_REF}" "${MUCORE_REPO}" third_party/mucore \
+            || git clone --depth 1 "${MUCORE_REPO}" third_party/mucore
+          git clone --depth 1 --branch "${LWIP_TAG}" "${LWIP_REPO}" third_party/lwip
+
+      - name: Build and run host unit & lwIP integration tests with ASan + UBSan
+        run: python3 tools/run_host_tests.py --asan
+
+  firmware-esp32c3:
+    name: ESP32-C3 bare-metal firmware build (xiao-esp32c3)
+    needs: web-and-wasm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: dist
+
+      - name: Fetch mucore and lwIP 2.2.0
+        run: |
+          git clone --depth 1 --branch "${MUCORE_REF}" "${MUCORE_REPO}" third_party/mucore \
+            || git clone --depth 1 "${MUCORE_REPO}" third_party/mucore
+          git clone --depth 1 --branch "${LWIP_TAG}" "${LWIP_REPO}" third_party/lwip
+
+      - name: Cache Espressif riscv32-esp-elf toolchain
+        id: esp-tc
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/riscv32-esp-elf-${{ env.ESP_TOOLCHAIN_VER }}
+          key: riscv32-esp-elf-${{ env.ESP_TOOLCHAIN_VER }}-x86_64-v1
+
+      - name: Download Espressif riscv32-esp-elf toolchain
+        if: steps.esp-tc.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.cache/riscv32-esp-elf-${ESP_TOOLCHAIN_VER}
+          curl -fsSL --retry 5 --retry-delay 5 --connect-timeout 30 --max-time 600 \
+            "https://github.com/espressif/crosstool-NG/releases/download/${ESP_TOOLCHAIN_VER}/riscv32-esp-elf-15.2.0_20251204-x86_64-linux-gnu.tar.xz" \
+            | tar -xJ --strip-components=1 -C ~/.cache/riscv32-esp-elf-${ESP_TOOLCHAIN_VER}
+
+      - name: Add riscv32-esp-elf to PATH
+        run: |
+          echo "$HOME/.cache/riscv32-esp-elf-${ESP_TOOLCHAIN_VER}/bin" >> "$GITHUB_PATH"
+          "$HOME/.cache/riscv32-esp-elf-${ESP_TOOLCHAIN_VER}/bin/riscv32-esp-elf-g++" --version
+
+      - name: Build and verify ESP32-C3 Direct Boot firmware
+        run: python3 tools/build_firmware.py --board xiao-esp32c3
+
+      - name: Record firmware memory summary
+        run: |
+          {
+            echo "### xiao-esp32c3"
+            echo '```'
+            riscv32-esp-elf-size -A build/firmware/twai_bridge.elf
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload ESP32-C3 firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-xiao-esp32c3
+          path: |
+            build/firmware/twai_bridge.bin
+            build/firmware/twai_bridge.elf
+          retention-days: 14

@@ -5,6 +5,7 @@
 
 #include "board_config.hpp"
 #include "mucore/core/crc.hpp"
+#include "version.hpp"
 
 namespace twai_bridge {
 
@@ -340,7 +341,7 @@ size_t format_status_json(const BridgeConfig& cfg, uint8_t active_node_id,
   std::snprintf(
       tmp, sizeof(tmp),
       "{\"type\":\"status\",\"device\":\"twai-bridge\",\"hardware\":\"ESP32-C3\","
-      "\"firmware_version\":\"0.1.0\",\"ip\":\"%u.%u.%u.%u\","
+      "\"firmware_version\":\"" TWAI_BRIDGE_VERSION_STRING "\",\"ip\":\"%u.%u.%u.%u\","
       "\"dhcp_range\":\"%u.%u.%u.%u-%u.%u.%u.%u\","
       "\"udp_mcast\":\"239.65.82.%u:%u\",\"transport\":\"wifi-ap+usb-serial\","
       "\"wifi_ssid\":",

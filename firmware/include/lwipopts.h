@@ -44,7 +44,11 @@
 #define LWIP_PROVIDE_ERRNO 1
 
 // Memory sizing (static pools, zero heap outside lwIP's fixed mem_ram arena)
+#if defined(__LP64__) || defined(_WIN64) || defined(__x86_64__) || defined(__aarch64__)
+#define MEM_ALIGNMENT 8
+#else
 #define MEM_ALIGNMENT 4
+#endif
 #define MEM_SIZE (28 * 1024)
 #define MEMP_NUM_PBUF 40
 #define MEMP_NUM_UDP_PCB 6

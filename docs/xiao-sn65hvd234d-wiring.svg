@@ -1,0 +1,236 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 420" width="880" height="420" role="img" aria-label="Connection diagram from Seeed Studio XIAO ESP32-C3 to TI SN65HVD234D 8-SOIC CAN transceiver">
+  <defs>
+    <marker id="arr-orange" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#ff8000" />
+    </marker>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#3b82f6" />
+    </marker>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#22c55e" />
+    </marker>
+  </defs>
+
+  <!-- Self-contained SFWA dark-slate card background (readable in GitHub Light & Dark modes) -->
+  <rect x="0" y="0" width="880" height="420" rx="12" fill="#181915" />
+  <rect x="0.75" y="0.75" width="878.5" height="418.5" rx="11.5" fill="none" stroke="#34372f" stroke-width="1.5" />
+
+  <!-- Header & Legend Bar -->
+  <rect x="0" y="0" width="880" height="42" rx="12" fill="#242620" />
+  <rect x="0" y="30" width="880" height="12" fill="#242620" />
+  <line x1="0" y1="42" x2="880" y2="42" stroke="#34372f" stroke-width="1" />
+  <rect x="16" y="13" width="4" height="16" rx="2" fill="#ff8000" />
+  <text x="28" y="25.5" font-size="13.5" font-weight="700" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" fill="#f3f2ee">XIAO ESP32-C3 &#8596; TI SN65HVD234D (8-SOIC, 3.3 V)</text>
+
+  <!-- Legend Pills -->
+  <g font-size="11.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" fill="#e5e4df">
+    <circle cx="448" cy="21" r="4" fill="#ff8000" />
+    <text x="457" y="25">TX</text>
+
+    <circle cx="492" cy="21" r="4" fill="#3b82f6" />
+    <text x="501" y="25">RX</text>
+
+    <circle cx="536" cy="21" r="4" fill="#22c55e" />
+    <text x="545" y="25">RS/Silent</text>
+
+    <circle cx="634" cy="21" r="4" fill="#ef4444" />
+    <text x="643" y="25">3.3V &amp; EN</text>
+
+    <circle cx="728" cy="21" r="4" fill="#94a3b8" />
+    <text x="737" y="25">GND</text>
+
+    <circle cx="780" cy="21" r="4" fill="#eab308" />
+    <text x="789" y="25">CANH/L</text>
+  </g>
+
+  <!-- Schematic Content shifted below header bar -->
+  <g transform="translate(0, 48)">
+    <!-- ==================== XIAO ESP32-C3 (Top View) ==================== -->
+    <g id="xiao-board">
+      <!-- USB-C Connector -->
+      <rect x="130" y="34" width="60" height="22" rx="4" fill="#242620" stroke="#8a8d82" stroke-width="1.5" />
+      <text x="160" y="49" text-anchor="middle" font-size="12" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" fill="#b4b6ac">USB-C</text>
+
+      <!-- PCB Outline -->
+      <rect x="86" y="50" width="148" height="252" rx="8" fill="#242620" stroke="#484b40" stroke-width="1.8" />
+      <text x="160" y="138" text-anchor="middle" font-size="13.5" font-weight="700" font-family="system-ui, -apple-system, sans-serif" fill="#f3f2ee">XIAO</text>
+      <text x="160" y="155" text-anchor="middle" font-size="12" font-weight="600" font-family="system-ui, -apple-system, sans-serif" fill="#f3f2ee">ESP32-C3</text>
+      <text x="160" y="172" text-anchor="middle" font-size="11.5" font-family="system-ui, -apple-system, sans-serif" fill="#9a9d92">(Top View)</text>
+
+      <!-- Left Header Pads (D0..D6) -->
+      <circle cx="86" cy="76" r="4.5" fill="#181915" stroke="#6b6e64" stroke-width="1.4" />
+      <text x="97" y="80" font-size="12" font-family="ui-monospace, Menlo, monospace" fill="#777a70">D0</text>
+
+      <circle cx="86" cy="110" r="4.5" fill="#181915" stroke="#6b6e64" stroke-width="1.4" />
+      <text x="97" y="114" font-size="12" font-family="ui-monospace, Menlo, monospace" fill="#777a70">D1</text>
+
+      <circle cx="86" cy="144" r="4.5" fill="#181915" stroke="#6b6e64" stroke-width="1.4" />
+      <text x="97" y="148" font-size="12" font-family="ui-monospace, Menlo, monospace" fill="#777a70">D2</text>
+
+      <!-- D3 (GPIO5) -->
+      <circle cx="86" cy="178" r="5" fill="#22c55e" stroke="#242620" stroke-width="1.2" />
+      <text x="97" y="182" font-size="12" font-weight="700" font-family="ui-monospace, Menlo, monospace" fill="#f3f2ee">D3</text>
+      <text x="118" y="182" font-size="12" font-family="ui-monospace, Menlo, monospace" fill="#9a9d92">IO5</text>
+
+      <!-- D4 (GPIO6) -->
+      <circle cx="86" cy="212" r="5" fill="#ff8000" stroke="#242620" stroke-width="1.2" />
+      <text x="97" y="216" font-size="12" font-weight="700" font-family="ui-monospace, Menlo, monospace" fill="#f3f2ee">D4</text>
+      <text x="118" y="216" font-size="12" font-family="ui-monospace, Menlo, monospace" fill="#9a9d92">IO6</text>
+
+      <!-- D5 (GPIO7) -->
+      <circle cx="86" cy="246" r="5" fill="#3b82f6" stroke="#242620" stroke-width="1.2" />
+      <text x="97" y="250" font-size="12" font-weight="700" font-family="ui-monospace, Menlo, monospace" fill="#f3f2ee">D5</text>
+      <text x="118" y="250" font-size="12" font-family="ui-monospace, Menlo, monospace" fill="#9a9d92">IO7</text>
+
+      <circle cx="86" cy="280" r="4.5" fill="#181915" stroke="#6b6e64" stroke-width="1.4" />
+      <text x="97" y="284" font-size="12" font-family="ui-monospace, Menlo, monospace" fill="#777a70">D6</text>
+
+      <!-- Right Header Pads (5V, GND, 3V3, D10..D7) -->
+      <circle cx="234" cy="76" r="4.5" fill="#181915" stroke="#6b6e64" stroke-width="1.4" />
+      <text x="223" y="80" text-anchor="end" font-size="12" font-family="ui-monospace, Menlo, monospace" fill="#777a70">5V NC</text>
+
+      <circle cx="234" cy="110" r="5" fill="#94a3b8" stroke="#242620" stroke-width="1.2" />
+      <text x="223" y="114" text-anchor="end" font-size="12" font-weight="700" font-family="ui-monospace, Menlo, monospace" fill="#f3f2ee">GND</text>
+
+      <circle cx="234" cy="144" r="5" fill="#ef4444" stroke="#242620" stroke-width="1.2" />
+      <text x="223" y="148" text-anchor="end" font-size="12" font-weight="700" font-family="ui-monospace, Menlo, monospace" fill="#f3f2ee">3V3</text>
+
+      <circle cx="234" cy="178" r="4.5" fill="#181915" stroke="#6b6e64" stroke-width="1.4" />
+      <text x="223" y="182" text-anchor="end" font-size="12" font-family="ui-monospace, Menlo, monospace" fill="#777a70">D10</text>
+
+      <circle cx="234" cy="212" r="4.5" fill="#181915" stroke="#6b6e64" stroke-width="1.4" />
+      <text x="223" y="216" text-anchor="end" font-size="12" font-family="ui-monospace, Menlo, monospace" fill="#777a70">D9</text>
+
+      <circle cx="234" cy="246" r="4.5" fill="#181915" stroke="#6b6e64" stroke-width="1.4" />
+      <text x="223" y="250" text-anchor="end" font-size="12" font-family="ui-monospace, Menlo, monospace" fill="#777a70">D8</text>
+
+      <circle cx="234" cy="280" r="4.5" fill="#181915" stroke="#6b6e64" stroke-width="1.4" />
+      <text x="223" y="284" text-anchor="end" font-size="12" font-family="ui-monospace, Menlo, monospace" fill="#777a70">D7</text>
+    </g>
+
+    <!-- ==================== SN65HVD234D (8-SOIC Top View) ==================== -->
+    <g id="can-ic">
+      <rect x="444" y="102" width="136" height="196" rx="6" fill="#242620" stroke="#c9cbc2" stroke-width="1.8" />
+      <path d="M 498 102 A 14 14 0 0 0 526 102" fill="none" stroke="#8a8d82" stroke-width="1.5" />
+      <circle cx="462" cy="118" r="3.5" fill="#8a8d82" />
+
+      <text x="512" y="186" text-anchor="middle" font-size="12.5" font-weight="700" font-family="ui-monospace, Menlo, monospace" fill="#f3f2ee">SN65HVD234D</text>
+      <text x="512" y="203" text-anchor="middle" font-size="11.5" font-family="system-ui, -apple-system, sans-serif" fill="#9a9d92">8-SOIC (Top)</text>
+      <text x="512" y="220" text-anchor="middle" font-size="11.5" font-family="system-ui, -apple-system, sans-serif" fill="#9a9d92">3.3 V CAN</text>
+
+      <!-- Left Pins 1..4 -->
+      <rect x="434" y="130" width="10" height="8" rx="1" fill="#ff8000" />
+      <text x="451" y="138" font-size="12" font-weight="700" font-family="ui-monospace, Menlo, monospace" fill="#f3f2ee">1 D</text>
+
+      <rect x="434" y="174" width="10" height="8" rx="1" fill="#94a3b8" />
+      <text x="451" y="182" font-size="12" font-weight="700" font-family="ui-monospace, Menlo, monospace" fill="#f3f2ee">2 GND</text>
+
+      <rect x="434" y="218" width="10" height="8" rx="1" fill="#ef4444" />
+      <text x="451" y="226" font-size="12" font-weight="700" font-family="ui-monospace, Menlo, monospace" fill="#f3f2ee">3 VCC</text>
+
+      <rect x="434" y="262" width="10" height="8" rx="1" fill="#3b82f6" />
+      <text x="451" y="270" font-size="12" font-weight="700" font-family="ui-monospace, Menlo, monospace" fill="#f3f2ee">4 R</text>
+
+      <!-- Right Pins 8..5 -->
+      <rect x="580" y="130" width="10" height="8" rx="1" fill="#22c55e" />
+      <text x="573" y="138" text-anchor="end" font-size="12" font-weight="700" font-family="ui-monospace, Menlo, monospace" fill="#f3f2ee">RS 8</text>
+
+      <rect x="580" y="174" width="10" height="8" rx="1" fill="#eab308" />
+      <text x="573" y="182" text-anchor="end" font-size="12" font-weight="700" font-family="ui-monospace, Menlo, monospace" fill="#f3f2ee">CANH 7</text>
+
+      <rect x="580" y="218" width="10" height="8" rx="1" fill="#06b6d4" />
+      <text x="573" y="226" text-anchor="end" font-size="12" font-weight="700" font-family="ui-monospace, Menlo, monospace" fill="#f3f2ee">CANL 6</text>
+
+      <rect x="580" y="262" width="10" height="8" rx="1" fill="#ef4444" />
+      <text x="573" y="270" text-anchor="end" font-size="12" font-weight="700" font-family="ui-monospace, Menlo, monospace" fill="#f3f2ee">EN 5</text>
+    </g>
+
+    <!-- ==================== CAN Bus / DroneCAN JST-GH 4-Pin ==================== -->
+    <g id="can-bus-conn">
+      <rect x="742" y="114" width="122" height="176" rx="7" fill="#242620" stroke="#484b40" stroke-width="1.6" />
+      <text x="803" y="134" text-anchor="middle" font-size="12" font-weight="700" font-family="system-ui, -apple-system, sans-serif" fill="#f3f2ee">DroneCAN</text>
+      <text x="803" y="149" text-anchor="middle" font-size="11.5" font-family="system-ui, -apple-system, sans-serif" fill="#9a9d92">JST-GH 4-pin</text>
+
+      <circle cx="742" cy="158" r="4" fill="#181915" stroke="#6b6e64" stroke-width="1.2" />
+      <text x="752" y="162" font-size="12" font-family="ui-monospace, Menlo, monospace" fill="#777a70">1 +5V NC</text>
+
+      <circle cx="742" cy="178" r="4.5" fill="#eab308" />
+      <text x="752" y="182" font-size="12" font-weight="700" font-family="ui-monospace, Menlo, monospace" fill="#f3f2ee">2 CANH</text>
+
+      <circle cx="742" cy="222" r="4.5" fill="#06b6d4" />
+      <text x="752" y="226" font-size="12" font-weight="700" font-family="ui-monospace, Menlo, monospace" fill="#f3f2ee">3 CANL</text>
+
+      <circle cx="742" cy="266" r="4.5" fill="#94a3b8" />
+      <text x="752" y="270" font-size="12" font-weight="700" font-family="ui-monospace, Menlo, monospace" fill="#f3f2ee">4 GND</text>
+    </g>
+
+    <!-- ==================== WIRES ==================== -->
+
+    <!-- NET: GND -->
+    <g>
+      <path d="M 239 110 L 366 110 L 366 178 L 434 178" fill="none" stroke="#94a3b8" stroke-width="2.4" stroke-linejoin="round" />
+      <path d="M 366 178 L 366 346 L 716 346 L 716 266 L 737 266" fill="none" stroke="#94a3b8" stroke-width="2.2" stroke-linejoin="round" />
+      <circle cx="366" cy="178" r="3.5" fill="#94a3b8" />
+      <text x="530" y="340" text-anchor="middle" font-size="11.5" font-family="ui-monospace, Menlo, monospace" fill="#9a9d92">GND (common bus reference)</text>
+    </g>
+
+    <!-- NET: 3.3V + EN + C1 Decoupling Cap -->
+    <g>
+      <path d="M 239 144 L 392 144 L 392 222 L 434 222" fill="none" stroke="#ef4444" stroke-width="2.4" stroke-linejoin="round" />
+      <path d="M 392 222 L 392 320 L 614 320 L 614 266 L 590 266" fill="none" stroke="#ef4444" stroke-width="2.2" stroke-linejoin="round" />
+      <circle cx="392" cy="222" r="3.5" fill="#ef4444" />
+      <text x="506" y="313" text-anchor="middle" font-size="11.5" font-family="ui-monospace, Menlo, monospace" fill="#f87171">3.3V &#8594; EN (tie HIGH)</text>
+
+      <!-- C1 100 nF Decoupling Capacitor -->
+      <line x1="414" y1="178" x2="414" y2="195" stroke="#94a3b8" stroke-width="2" />
+      <line x1="406" y1="195" x2="422" y2="195" stroke="#f3f2ee" stroke-width="2.2" />
+      <line x1="406" y1="203" x2="422" y2="203" stroke="#f3f2ee" stroke-width="2.2" />
+      <line x1="414" y1="203" x2="414" y2="222" stroke="#ef4444" stroke-width="2" />
+      <circle cx="414" cy="178" r="3" fill="#94a3b8" />
+      <circle cx="414" cy="222" r="3" fill="#ef4444" />
+      <text x="412" y="168" text-anchor="middle" font-size="11.5" font-family="ui-monospace, Menlo, monospace" fill="#f3f2ee">100nF</text>
+    </g>
+
+    <!-- NET: CAN_TX (D4 / GPIO6 -> Pin 1 D) -->
+    <g>
+      <path d="M 81 212 L 42 212 L 42 28 L 332 28 L 332 134 L 429 134" fill="none" stroke="#ff8000" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#arr-orange)" />
+      <text x="188" y="22" text-anchor="middle" font-size="11.5" font-weight="600" font-family="ui-monospace, Menlo, monospace" fill="#ff9a33">CAN_TX (D4/IO6 &#8594; Pin 1 D)</text>
+    </g>
+
+    <!-- NET: CAN_RX (Pin 4 R -> D5 / GPIO7) -->
+    <g>
+      <path d="M 434 266 L 326 266 L 326 320 L 58 320 L 58 246 L 81 246" fill="none" stroke="#3b82f6" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#arr-blue)" />
+      <text x="192" y="338" text-anchor="middle" font-size="11.5" font-weight="600" font-family="ui-monospace, Menlo, monospace" fill="#60a5fa">CAN_RX (Pin 4 R &#8594; D5/IO7)</text>
+    </g>
+
+    <!-- NET: SILENT / RS (D3 / GPIO5 -> Pin 8 RS + optional 10k pull-up) -->
+    <g>
+      <path d="M 81 178 L 22 178 L 22 9 L 614 9 L 614 134 L 594 134" fill="none" stroke="#22c55e" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#arr-green)" />
+      <text x="476" y="24" text-anchor="middle" font-size="11.5" font-weight="600" font-family="ui-monospace, Menlo, monospace" fill="#4ade80">RS (D3/IO5: L=1Mbps, H=Listen)</text>
+
+      <!-- Optional 10k pull-up to 3V3 -->
+      <line x1="614" y1="134" x2="646" y2="134" stroke="#22c55e" stroke-width="1.6" stroke-dasharray="3 2" />
+      <circle cx="614" cy="134" r="3" fill="#22c55e" />
+      <rect x="646" y="127" width="32" height="14" rx="2" fill="#242620" stroke="#8a8d82" stroke-width="1.3" stroke-dasharray="3 2" />
+      <line x1="678" y1="134" x2="696" y2="134" stroke="#ef4444" stroke-width="1.6" stroke-dasharray="3 2" />
+      <line x1="696" y1="127" x2="696" y2="141" stroke="#ef4444" stroke-width="2" />
+      <text x="702" y="138" font-size="11.5" font-weight="600" font-family="ui-monospace, Menlo, monospace" fill="#f87171">3V3</text>
+      <text x="662" y="120" text-anchor="middle" font-size="11.5" font-family="ui-monospace, Menlo, monospace" fill="#9a9d92">opt 10k&#937;</text>
+    </g>
+
+    <!-- NET: CANH & CANL + Optional 120 Ohm Termination -->
+    <g>
+      <line x1="590" y1="178" x2="737" y2="178" stroke="#eab308" stroke-width="2.6" />
+      <line x1="590" y1="222" x2="737" y2="222" stroke="#06b6d4" stroke-width="2.6" />
+
+      <rect x="636" y="164" width="60" height="72" rx="4" fill="none" stroke="#6b6e64" stroke-width="1" stroke-dasharray="3 3" />
+      <line x1="666" y1="178" x2="666" y2="188" stroke="#eab308" stroke-width="1.8" />
+      <rect x="659" y="188" width="14" height="24" rx="2" fill="#242620" stroke="#f3f2ee" stroke-width="1.4" />
+      <line x1="666" y1="212" x2="666" y2="222" stroke="#06b6d4" stroke-width="1.8" />
+      <circle cx="666" cy="178" r="3" fill="#eab308" />
+      <circle cx="666" cy="222" r="3" fill="#06b6d4" />
+      <text x="666" y="252" text-anchor="middle" font-size="11.5" font-family="ui-monospace, Menlo, monospace" fill="#9a9d92">opt 120&#937;</text>
+      <text x="666" y="266" text-anchor="middle" font-size="11" font-family="system-ui, -apple-system, sans-serif" fill="#9a9d92">(end only)</text>
+    </g>
+  </g>
+</svg>

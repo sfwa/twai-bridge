@@ -1,0 +1,252 @@
+# Builds and verifies the WebAssembly Web GUI and bare-metal ESP32-C3 Direct Boot
+# firmware on v* tags, computes SHA256SUMS.txt, publishes a GitHub Release with
+# ready-to-flash binaries, and optionally deploys the static GUI to Cloudflare.
+# Manual workflow_dispatch runs build and verify everything without publishing
+# unless dry_run is explicitly set to false.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and verify release artifacts without publishing"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  MUCORE_REPO: https://github.com/thiemar/mucore.git
+  MUCORE_REF: feat/esp32c3-hal-and-wifi
+  LWIP_REPO: https://github.com/lwip-tcpip/lwip.git
+  LWIP_TAG: STABLE-2_2_0_RELEASE
+  ESP_TOOLCHAIN_VER: esp-15.2.0_20251204
+
+jobs:
+  check-version:
+    name: Verify version header, CITATION.cff, CHANGELOG, and tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+      prerelease: ${{ steps.ver.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check version consistency
+        id: ver
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+
+          hdr = open("firmware/include/version.hpp", encoding="utf-8").read()
+          parts = {}
+          for k in ("MAJOR", "MINOR", "PATCH"):
+              m = re.search(rf"^#define\s+TWAI_BRIDGE_VERSION_{k}\s+(\d+)\s*$", hdr, re.M)
+              assert m, f"Missing TWAI_BRIDGE_VERSION_{k}"
+              parts[k] = m.group(1)
+          for k in ("PRERELEASE", "STRING"):
+              m = re.search(rf'^#define\s+TWAI_BRIDGE_VERSION_{k}\s+"([^"]*)"\s*$', hdr, re.M)
+              assert m, f"Missing TWAI_BRIDGE_VERSION_{k}"
+              parts[k] = m.group(1)
+
+          expected = f"{parts['MAJOR']}.{parts['MINOR']}.{parts['PATCH']}"
+          if parts["PRERELEASE"]:
+              expected = f"{expected}-{parts['PRERELEASE']}"
+          if parts["STRING"] != expected:
+              sys.exit(f"TWAI_BRIDGE_VERSION_STRING={parts['STRING']!r} != {expected!r}")
+
+          cff = open("CITATION.cff", encoding="utf-8").read()
+          m = re.search(r'^version:\s*["\']?([^"\'\s#]+)["\']?', cff, re.M)
+          if not m or m.group(1) != expected:
+              sys.exit(f"CITATION.cff version {m.group(1) if m else None!r} != {expected!r}")
+
+          tag = f"v{expected}"
+          if os.environ.get("GITHUB_REF_TYPE") == "tag":
+              ref_tag = os.environ.get("GITHUB_REF_NAME", "")
+              if ref_tag != tag:
+                  sys.exit(f"Release tag {ref_tag!r} does not match version {tag!r}")
+              changelog = open("CHANGELOG.md", encoding="utf-8").read()
+              if not any(line.startswith(f"## [{expected}]") for line in changelog.splitlines()):
+                  sys.exit(f"CHANGELOG.md has no section for '## [{expected}]'")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={expected}\n")
+              out.write(f"tag={tag}\n")
+              out.write(f"prerelease={'true' if parts['PRERELEASE'] else 'false'}\n")
+          print(f"Verified release version {expected} (tag={tag}, prerelease={bool(parts['PRERELEASE'])})")
+          PY
+
+  build-release:
+    name: Build & verify Web GUI, host tests, and ESP32-C3 firmware
+    needs: check-version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install clang and lld for wasm32 build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Build release Web GUI bundle (${{ needs.check-version.outputs.tag }})
+        run: python3 tools/build_web.py --version "${{ needs.check-version.outputs.tag }}"
+
+      - name: Run JS & WASM test suites
+        run: |
+          node tests/test_wasm_codecs.mjs
+          node tests/test_capture_and_protocol.mjs
+
+      - name: Fetch mucore and lwIP 2.2.0
+        run: |
+          git clone --depth 1 --branch "${MUCORE_REF}" "${MUCORE_REPO}" third_party/mucore \
+            || git clone --depth 1 "${MUCORE_REPO}" third_party/mucore
+          git clone --depth 1 --branch "${LWIP_TAG}" "${LWIP_REPO}" third_party/lwip
+
+      - name: Run C++17 firmware host unit & lwIP integration tests (ASan + UBSan)
+        run: python3 tools/run_host_tests.py --asan
+
+      - name: Cache Espressif riscv32-esp-elf toolchain
+        id: esp-tc
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/riscv32-esp-elf-${{ env.ESP_TOOLCHAIN_VER }}
+          key: riscv32-esp-elf-${{ env.ESP_TOOLCHAIN_VER }}-x86_64-v1
+
+      - name: Download Espressif riscv32-esp-elf toolchain
+        if: steps.esp-tc.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.cache/riscv32-esp-elf-${ESP_TOOLCHAIN_VER}
+          curl -fsSL --retry 5 --retry-delay 5 --connect-timeout 30 --max-time 600 \
+            "https://github.com/espressif/crosstool-NG/releases/download/${ESP_TOOLCHAIN_VER}/riscv32-esp-elf-15.2.0_20251204-x86_64-linux-gnu.tar.xz" \
+            | tar -xJ --strip-components=1 -C ~/.cache/riscv32-esp-elf-${ESP_TOOLCHAIN_VER}
+
+      - name: Add riscv32-esp-elf to PATH
+        run: echo "$HOME/.cache/riscv32-esp-elf-${ESP_TOOLCHAIN_VER}/bin" >> "$GITHUB_PATH"
+
+      - name: Build ESP32-C3 Direct Boot firmware (xiao-esp32c3)
+        run: python3 tools/build_firmware.py --board xiao-esp32c3
+
+      - name: Package versioned release artifacts and SHA256SUMS.txt
+        run: |
+          TAG="${{ needs.check-version.outputs.tag }}"
+          mkdir -p release-files
+          cp build/firmware/twai_bridge.bin "release-files/twai-bridge-xiao-esp32c3-${TAG}.bin"
+          cp build/firmware/twai_bridge.elf "release-files/twai-bridge-xiao-esp32c3-${TAG}.elf"
+          cp dist/index.html "release-files/twai-bridge-web-${TAG}.html"
+          cp dist/index.html.gz "release-files/twai-bridge-web-${TAG}.html.gz"
+          (cd release-files && sha256sum twai-bridge-* | sort -k2 > SHA256SUMS.txt)
+          ls -lh release-files/
+          cat release-files/SHA256SUMS.txt
+
+      - name: Upload release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: release-files/
+          retention-days: 14
+
+      - name: Upload static web site artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-site
+          path: dist/site/
+          retention-days: 7
+
+  github-release:
+    name: Publish GitHub Release
+    needs: [check-version, build-release]
+    if: startsWith(github.ref, 'refs/tags/v') && (github.event_name != 'workflow_dispatch' || !inputs.dry_run)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
+          path: release-files
+
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          python3 - <<'PY'
+          import os
+          ver = os.environ["REL_VER"]
+          tag = os.environ["REL_TAG"]
+          lines = open("CHANGELOG.md", encoding="utf-8").read().splitlines()
+          body = []
+          capturing = False
+          for line in lines:
+              if line.startswith(f"## [{ver}]"):
+                  capturing = True
+                  continue
+              if capturing and line.startswith("## ["):
+                  break
+              if capturing:
+                  body.append(line)
+          notes = "\n".join(body).strip() or f"Release {tag}."
+          checksums = open("release-files/SHA256SUMS.txt", encoding="utf-8").read().strip()
+          full = (
+              f"## TWAI-Bridge {ver}\n\n"
+              f"{notes}\n\n"
+              f"### Quick Flash (Seeed Studio XIAO ESP32-C3)\n\n"
+              f"```bash\n"
+              f"esptool --chip esp32c3 --baud 460800 write-flash 0x0 twai-bridge-xiao-esp32c3-{tag}.bin\n"
+              f"```\n\n"
+              f"### SHA-256 Checksums\n\n"
+              f"```\n{checksums}\n```\n"
+          )
+          open("release-notes.md", "w", encoding="utf-8").write(full)
+          PY
+        env:
+          REL_VER: ${{ needs.check-version.outputs.version }}
+          REL_TAG: ${{ needs.check-version.outputs.tag }}
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          EXTRA_FLAGS=""
+          if [ "${{ needs.check-version.outputs.prerelease }}" = "true" ]; then
+            EXTRA_FLAGS="--prerelease"
+          fi
+          gh release create "${GITHUB_REF_NAME}" release-files/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "TWAI-Bridge ${{ needs.check-version.outputs.version }}" \
+            --notes-file release-notes.md \
+            ${EXTRA_FLAGS}
+
+  deploy-web:
+    name: Deploy Web GUI to https://twai-bridge.e76.ch
+    needs: [check-version, github-release]
+    if: startsWith(github.ref, 'refs/tags/v') && needs.check-version.outputs.prerelease == 'false'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-site
+          path: dist/site
+
+      - name: Deploy via Cloudflare Wrangler (when CLOUDFLARE_API_TOKEN is set)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -z "${CLOUDFLARE_API_TOKEN}" ]; then
+            echo "CLOUDFLARE_API_TOKEN not configured; skipping https://twai-bridge.e76.ch deploy."
+            exit 0
+          fi
+          npx --yes wrangler@latest deploy

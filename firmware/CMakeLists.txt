@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
-project(twai_bridge_firmware VERSION 0.1.0 LANGUAGES C CXX ASM)
+include("${CMAKE_CURRENT_LIST_DIR}/cmake/ReadVersion.cmake")
+read_version("${CMAKE_CURRENT_LIST_DIR}/include/version.hpp" TWAI_BRIDGE twai_bridge_version twai_bridge_version_prerelease)
+project(twai_bridge_firmware VERSION ${twai_bridge_version} LANGUAGES C CXX ASM)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -119,6 +121,21 @@ if(TWAI_BOARD_CONFIG_HEADER)
     list(APPEND TWAI_BOARD_DEFINES "TWAI_BOARD_CONFIG_HEADER=\"${TWAI_BOARD_CONFIG_HEADER}\"")
 endif()
 
+# Detect 8-char hex git commit hash for mucore's firmware descriptor.
+set(TWAI_GIT_SHORT "00000001")
+find_package(Git QUIET)
+if(Git_FOUND)
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" -C "${TWAI_REPO_ROOT}" rev-parse --short=8 HEAD
+        OUTPUT_VARIABLE _git_short
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+    )
+    if(_git_short MATCHES "^[0-9a-fA-F]{8}$")
+        set(TWAI_GIT_SHORT "${_git_short}")
+    endif()
+endif()
+
 mucore_add_firmware(
     TARGET twai_bridge
     OUTPUT_NAME "twai_bridge"
@@ -129,9 +146,9 @@ mucore_add_firmware(
     DEVICE "ESP32C3"
     BOARD_NAME "org.sfwa.twai_bridge"
     BOARD_ID 3210
-    VERSION_MAJOR 0
-    VERSION_MINOR 1
-    GIT_SHORT "00000001"
+    VERSION_MAJOR ${TWAI_BRIDGE_MAJOR}
+    VERSION_MINOR ${TWAI_BRIDGE_MINOR}
+    GIT_SHORT "${TWAI_GIT_SHORT}"
     MIN_STACK 12K
     HAS_WIFI
     SOURCES
