@@ -39,6 +39,21 @@ const MAX_MONITOR_FRAMES = 2500;
 const MAX_MONITOR_TRANSFERS = 1500;
 const RENDER_WINDOW = 250;
 const PLOT_COLORS = ['#FF8000', '#0969da', '#2ea043', '#d29922', '#cf222e', '#8250df'];
+const PLOT_DASH_PATTERNS = [
+  [],
+  [8, 4],
+  [3, 3],
+  [10, 4, 2, 4],
+  [10, 3, 2, 3, 2, 3],
+  [4, 6],
+];
+
+function formatDataTypeSelection(selectedSet, allOpts = []) {
+  if (!selectedSet || selectedSet.size === 0) return '';
+  if (allOpts.length > 0 && selectedSet.size >= allOpts.length) return 'all';
+  if (selectedSet.size === 1) return Array.from(selectedSet)[0];
+  return `${selectedSet.size} types`;
+}
 
 function esc(s) {
   return String(s ?? '')
@@ -370,10 +385,11 @@ async function boot() {
   });
 
   const fltTypeCombo = new SearchCombobox($('flt-type-combo'), {
-    mode: 'single',
-    placeholder: 'Search DTID or name…',
+    mode: 'multi',
+    placeholder: 'All types or search…',
     ariaLabel: 'Filter by data type ID or name',
     getOptions: () => dataTypeOptionsAll,
+    formatMultiValue: formatDataTypeSelection,
     onChange: () => renderMonitor(),
   });
 
@@ -454,19 +470,21 @@ async function boot() {
   });
 
   const expDtidCombo = new SearchCombobox($('exp-dtid-combo'), {
-    mode: 'single',
-    placeholder: 'Search DTID or name…',
+    mode: 'multi',
+    placeholder: 'All types or search (Shift+click range)…',
     ariaLabel: 'Filter export by data type ID or name',
     getOptions: () => dataTypeOptionsAll,
+    formatMultiValue: formatDataTypeSelection,
     onChange: () => renderCapturePanel(),
   });
 
   const plotNodeCombo = new SearchCombobox($('plot-node-combo'), {
-    mode: 'single',
-    placeholder: '* or node…',
-    ariaLabel: 'Plotter node ID',
-    initialValue: '*',
-    getOptions: () => getNodeOptions({ includeWildcard: true }),
+    mode: 'multi',
+    placeholder: 'All nodes or pick…',
+    ariaLabel: 'Plotter nodes',
+    getOptions: () => getNodeOptions(),
+    parseMultiValue: parseNodeMultiSet,
+    formatMultiValue: formatNodeIdRanges,
   });
 
   const defaultPlotType = wasm.resolveType('uavcan.equipment.air_data.RawAirData')
@@ -633,6 +651,8 @@ async function boot() {
       dir: $('flt-dir').value,
       kind: $('flt-kind').value,
       nodeSet: parseNodeFilter(fltNodeCombo.getValue()),
+      dtidSet: fltTypeCombo.getSelectedSet(),
+      dtidAll: fltTypeCombo.isAllSelected(),
       query: fltTypeCombo.getValue().trim().toLowerCase(),
     };
   }
@@ -651,7 +671,9 @@ async function boot() {
     if (flt.kind === 'anonymous' && !isAnon) return false;
 
     if (flt.nodeSet && !flt.nodeSet.has(src) && !(dst && flt.nodeSet.has(dst))) return false;
-    if (flt.query) {
+    if (flt.dtidSet && flt.dtidSet.size > 0 && !flt.dtidAll) {
+      if (!flt.dtidSet.has(item.typeName)) return false;
+    } else if (flt.query && flt.query !== 'all' && flt.query !== '*' && !flt.dtidAll) {
       const hay = `${dtid} ${item.typeName.toLowerCase()} ${src} ${dst}`;
       if (!hay.includes(flt.query)) return false;
     }
@@ -809,14 +831,11 @@ async function boot() {
     }).join('') || '<tr><td colspan="7" class="muted" style="text-align:center;padding:18px">No nodes heard yet.</td></tr>';
 
     const node = state.selectedNodeId !== null ? proto.nodes.get(state.selectedNodeId) : null;
-    const layout = $('nodes-layout');
     const inspCard = $('node-inspector-card');
 
     if (!node) {
-      layout.classList.remove('has-selection');
       inspCard.style.display = 'none';
     } else {
-      layout.classList.add('has-selection');
       inspCard.style.display = 'block';
       $('insp-title').textContent = `Node #${node.nodeId}${node.name ? ' · ' + node.name : ''}`;
       const sw = node.info?.software_version;
@@ -1310,6 +1329,8 @@ async function boot() {
       nodeList: expNodeListCombo.getValue().trim(),
       nodeMatch: $('exp-node-match').value,
       trafficType: $('exp-traffic').value,
+      dtidSet: expDtidCombo.getSelectedSet(),
+      dtidAll: expDtidCombo.isAllSelected(),
       dtidQuery: expDtidCombo.getValue().trim(),
     };
   }
@@ -1390,16 +1411,27 @@ async function boot() {
       toast(`"${fieldPath}" is not a valid field path for ${typeName}`, 'err');
       return false;
     }
+    const rawNode = String(nodeSpec || '').trim();
+    const parsedNodes = (!rawNode || rawNode === '*' || rawNode.toLowerCase() === 'all')
+      ? null
+      : parseNodeFilter(rawNode);
     const id = state.plotNextId++;
     const color = PLOT_COLORS[(id - 1) % PLOT_COLORS.length];
+    const series = new Map();
+    if (parsedNodes) {
+      const sorted = Array.from(parsedNodes).sort((a, b) => a - b);
+      sorted.forEach((nid, idx) => {
+        series.set(nid, { nodeId: nid, dashIdx: idx, points: [], lastVal: null });
+      });
+    }
     state.plotTraces.push({
       id,
-      node: String(nodeSpec || '*').trim() || '*',
+      nodes: parsedNodes, // null = all nodes
+      nodeLabel: parsedNodes ? formatNodeIdRanges(parsedNodes) : 'all',
       typeName,
       fieldPath,
       color,
-      points: [],
-      lastVal: null,
+      series,
     });
     renderPlotLegend();
     state.dirtyPlot = true;
@@ -1411,25 +1443,55 @@ async function boot() {
     const nowSec = performance.now() / 1000;
     for (const tr of state.plotTraces) {
       if (tr.typeName !== decoded.type.name) continue;
-      if (tr.node !== '*' && Number(tr.node) !== transfer.source) continue;
+      if (tr.nodes !== null && !tr.nodes.has(transfer.source)) continue;
       const v = getFieldByPath(decoded.value, tr.fieldPath);
       if (v === undefined) continue;
-      tr.points.push({ t: nowSec, v });
-      tr.lastVal = v;
-      if (tr.points.length > 600) tr.points.shift();
+      let s = tr.series.get(transfer.source);
+      if (!s) {
+        s = { nodeId: transfer.source, dashIdx: tr.series.size, points: [], lastVal: null };
+        tr.series.set(transfer.source, s);
+      }
+      s.points.push({ t: nowSec, v });
+      s.lastVal = v;
+      if (s.points.length > 600) s.points.shift();
       state.dirtyPlot = true;
     }
   }
 
+  function dashSwatchSvg(color, dashIdx) {
+    const dash = PLOT_DASH_PATTERNS[dashIdx % PLOT_DASH_PATTERNS.length];
+    const da = dash.length ? ` stroke-dasharray="${dash.join(',')}"` : '';
+    return `<svg width="24" height="8" viewBox="0 0 24 8" aria-hidden="true" style="flex:0 0 auto">` +
+      `<line x1="0" y1="4" x2="24" y2="4" stroke="${color}" stroke-width="2.2"${da}/></svg>`;
+  }
+
   function renderPlotLegend() {
     $('cnt-plot').textContent = String(state.plotTraces.length);
-    $('plot-legend').innerHTML = state.plotTraces.map((tr) =>
-      `<span class="pill" style="background:var(--surface);border:1px solid var(--border);color:var(--ink)">` +
-      `<span style="width:9px;height:9px;border-radius:50%;background:${tr.color};display:inline-block"></span> ` +
-      `#${esc(tr.node)} ${esc(tr.typeName.split('.').slice(-2).join('.'))}.${esc(tr.fieldPath)}` +
-      `${tr.lastVal !== null ? ` = <strong>${Number(tr.lastVal.toPrecision(5))}</strong>` : ''} ` +
-      `<button class="btn btn-sm" style="padding:0 5px;border:0;background:transparent" data-rm-trace="${tr.id}">×</button></span>`
-    ).join('') || '<span class="muted" style="font-size:12px">Add a trace above or click <strong>Demo Airspeed + ESC</strong>.</span>';
+    const items = [];
+    for (const tr of state.plotTraces) {
+      const shortType = tr.typeName.split('.').slice(-2).join('.');
+      const seriesList = Array.from(tr.series.values()).sort((a, b) => a.nodeId - b.nodeId);
+      if (!seriesList.length) {
+        items.push(
+          `<span class="pill" style="background:var(--surface);border:1px solid var(--border);color:var(--ink)">` +
+          `${dashSwatchSvg(tr.color, 0)} ` +
+          `[${esc(tr.nodeLabel)}] ${esc(shortType)}.${esc(tr.fieldPath)} ` +
+          `<button class="btn btn-sm" style="height:18px;padding:0 5px;border:0;background:transparent" data-rm-trace="${tr.id}">×</button></span>`
+        );
+      } else {
+        const nodeParts = seriesList.map((s) =>
+          `<span style="display:inline-flex;align-items:center;gap:4px">${dashSwatchSvg(tr.color, s.dashIdx)}` +
+          `#${s.nodeId}${s.lastVal !== null ? `=<strong>${Number(s.lastVal.toPrecision(5))}</strong>` : ''}</span>`
+        ).join('<span class="muted"> · </span>');
+        items.push(
+          `<span class="pill" style="background:var(--surface);border:1px solid var(--border);color:var(--ink);gap:6px">` +
+          `<span>${esc(shortType)}.${esc(tr.fieldPath)}:</span> ${nodeParts} ` +
+          `<button class="btn btn-sm" style="height:18px;padding:0 5px;border:0;background:transparent" data-rm-trace="${tr.id}">×</button></span>`
+        );
+      }
+    }
+    $('plot-legend').innerHTML = items.join('') ||
+      '<span class="muted" style="font-size:12px">Select nodes, a data type, and a valid field path, then click <strong>Add Trace</strong>.</span>';
   }
 
   function drawPlotCanvas() {
@@ -1448,7 +1510,12 @@ async function boot() {
     const pw = W - pad.l - pad.r;
     const ph = H - pad.t - pad.b;
 
-    const allPts = state.plotTraces.flatMap((tr) => tr.points);
+    const allPts = [];
+    for (const tr of state.plotTraces) {
+      for (const s of tr.series.values()) {
+        for (const p of s.points) allPts.push(p);
+      }
+    }
     if (allPts.length < 2) {
       ctx.fillStyle = mutedCol;
       ctx.font = '13px monospace';
@@ -1473,6 +1540,7 @@ async function boot() {
 
     ctx.strokeStyle = borderCol;
     ctx.lineWidth = 1;
+    ctx.setLineDash([]);
     ctx.fillStyle = mutedCol;
     ctx.font = '11px monospace';
     for (let i = 0; i <= 4; i++) {
@@ -1486,18 +1554,23 @@ async function boot() {
     }
 
     for (const tr of state.plotTraces) {
-      if (tr.points.length < 2) continue;
-      ctx.strokeStyle = tr.color;
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      tr.points.forEach((p, i) => {
-        const x = pad.l + ((p.t - tMin) / (tMax - tMin)) * pw;
-        const y = pad.t + (1 - (p.v - vMin) / (vMax - vMin)) * ph;
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
-      ctx.stroke();
+      const seriesList = Array.from(tr.series.values()).sort((a, b) => a.nodeId - b.nodeId);
+      for (const s of seriesList) {
+        if (s.points.length < 2) continue;
+        ctx.strokeStyle = tr.color;
+        ctx.lineWidth = 2;
+        ctx.setLineDash(PLOT_DASH_PATTERNS[s.dashIdx % PLOT_DASH_PATTERNS.length]);
+        ctx.beginPath();
+        s.points.forEach((p, i) => {
+          const x = pad.l + ((p.t - tMin) / (tMax - tMin)) * pw;
+          const y = pad.t + (1 - (p.v - vMin) / (vMax - vMin)) * ph;
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+      }
     }
+    ctx.setLineDash([]);
     renderPlotLegend();
   }
 
@@ -1640,10 +1713,6 @@ async function boot() {
     renderNodes();
   });
 
-  $('btn-insp-close').addEventListener('click', () => {
-    state.selectedNodeId = null;
-    renderNodes();
-  });
   $('btn-insp-refresh').addEventListener('click', async () => {
     if (state.selectedNodeId === null) return;
     const r = await proto.requestNodeInfo(state.selectedNodeId);
@@ -1724,12 +1793,6 @@ async function boot() {
   fwInput.addEventListener('change', async () => {
     const file = fwInput.files?.[0];
     if (file) stageFirmwareFile(file.name, new Uint8Array(await file.arrayBuffer()));
-  });
-  $('btn-fw-sample').addEventListener('click', () => {
-    const sample = new Uint8Array(4096);
-    for (let i = 0; i < sample.length; i++) sample[i] = (i * 37 + 0x5A) & 0xFF;
-    stageFirmwareFile('sfwa-airspeed-v1.5.bin', sample);
-    toast('Staged 4 KiB sample firmware image', 'ok');
   });
   $('btn-fw-start').addEventListener('click', () => {
     if (!state.stagedFw) return;
@@ -1936,18 +1999,18 @@ async function boot() {
       drawPlotCanvas();
     }
   });
-  $('btn-plot-preset').addEventListener('click', () => {
-    state.plotTraces = [];
-    addPlotTrace('42', 'uavcan.equipment.air_data.RawAirData', 'differential_pressure');
-    addPlotTrace('18', 'uavcan.equipment.esc.Status', 'rpm');
-    drawPlotCanvas();
-  });
   $('btn-plot-pause').addEventListener('click', () => {
     state.plotPaused = !state.plotPaused;
     $('btn-plot-pause').textContent = state.plotPaused ? 'Resume' : 'Pause';
   });
   $('btn-plot-clear').addEventListener('click', () => {
-    for (const tr of state.plotTraces) tr.points = [];
+    for (const tr of state.plotTraces) {
+      for (const s of tr.series.values()) {
+        s.points = [];
+        s.lastVal = null;
+      }
+    }
+    renderPlotLegend();
     drawPlotCanvas();
   });
   $('plot-legend').addEventListener('click', (ev) => {

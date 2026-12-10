@@ -103,6 +103,7 @@ export class SearchCombobox {
 
     this.value = String(initialValue ?? '');
     this.selectedSet = new Set();
+    this.freeText = '';
     this.open = false;
     this.filterText = '';
     this.activeIndex = -1;
@@ -160,13 +161,24 @@ export class SearchCombobox {
       } else {
         if (raw.trim() === '') {
           this.selectedSet.clear();
+          this.freeText = '';
           this.value = '';
           this.onChange('', this.selectedSet);
-        } else if (this.parseMultiValue && /^[\d,\-\s]+$/.test(raw.trim())) {
-          const parsed = this.parseMultiValue(raw);
-          if (parsed !== null) {
-            this.selectedSet = parsed;
-            this.value = raw.trim();
+        } else if (this.parseMultiValue) {
+          if (/^[\d,\-\s]+$/.test(raw.trim())) {
+            const parsed = this.parseMultiValue(raw);
+            if (parsed !== null) {
+              this.selectedSet = parsed;
+              this.freeText = '';
+              this.value = raw.trim();
+              this.onChange(this.value, this.selectedSet);
+            }
+          }
+        } else {
+          // Non-numeric multi-select (e.g. data types): allow free-text filter when no checkboxes selected
+          this.freeText = raw.trim();
+          if (this.selectedSet.size === 0) {
+            this.value = this.freeText;
             this.onChange(this.value, this.selectedSet);
           }
         }
@@ -261,9 +273,14 @@ export class SearchCombobox {
   setValue(val, { silent = false } = {}) {
     this.value = String(val ?? '');
     this.input.value = this.value;
-    if (this.mode === 'multi' && this.parseMultiValue) {
-      const parsed = this.parseMultiValue(this.value);
-      this.selectedSet = parsed || new Set();
+    this.freeText = '';
+    if (this.mode === 'multi') {
+      if (this.parseMultiValue) {
+        const parsed = this.parseMultiValue(this.value);
+        this.selectedSet = parsed || new Set();
+      } else if (!this.value) {
+        this.selectedSet = new Set();
+      }
     }
     if (!silent) {
       this.onChange(this.value, this.selectedSet);
@@ -272,6 +289,15 @@ export class SearchCombobox {
 
   getValue() {
     return this.value;
+  }
+
+  getSelectedSet() {
+    return this.selectedSet;
+  }
+
+  isAllSelected() {
+    const all = this.getOptions();
+    return all.length > 0 && this.selectedSet.size >= all.length;
   }
 
   selectSingle(val) {
@@ -298,7 +324,8 @@ export class SearchCombobox {
       else this.selectedSet.delete(v);
     }
     this.lastCheckboxIndex = idx;
-    this.value = this.formatMultiValue(this.selectedSet);
+    this.freeText = '';
+    this.value = this.formatMultiValue(this.selectedSet, this.getOptions());
     this.input.value = this.value;
     this.filterText = '';
     this._renderMenu();
@@ -342,12 +369,12 @@ export class SearchCombobox {
   _filteredOptions() {
     const all = this.getOptions();
     const rawQ = this.filterText.trim().toLowerCase();
-    // In multi-select, if the text equals the formatted selection, show all options.
-    if (!rawQ || (this.mode === 'multi' && rawQ === this.value.trim().toLowerCase() && /^[\d,\-\s]+$/.test(rawQ))) {
+    // In multi-select, if the text equals the formatted selection summary, show all options.
+    if (!rawQ || (this.mode === 'multi' && rawQ === this.value.trim().toLowerCase() && (this.selectedSet.size > 0 || rawQ === 'all'))) {
       return all;
     }
     return all.filter((o) => {
-      const hay = `${o.value} ${o.label || ''} ${o.sublabel || ''} ${o.searchText || ''}`.toLowerCase();
+      const hay = `${o.value} ${o.label || ''} ${o.sublabel || ''} ${o.badge || ''} ${o.searchText || ''}`.toLowerCase();
       return hay.includes(rawQ);
     });
   }
@@ -372,8 +399,10 @@ export class SearchCombobox {
       btnAll.textContent = 'All';
       btnAll.addEventListener('click', () => {
         for (const o of opts) this.selectedSet.add(o.value);
-        this.value = this.formatMultiValue(this.selectedSet);
+        this.freeText = '';
+        this.value = this.formatMultiValue(this.selectedSet, this.getOptions());
         this.input.value = this.value;
+        this.filterText = '';
         this._renderMenu();
         this.onChange(this.value, this.selectedSet);
       });
@@ -383,8 +412,10 @@ export class SearchCombobox {
       btnClear.textContent = 'Clear';
       btnClear.addEventListener('click', () => {
         this.selectedSet.clear();
+        this.freeText = '';
         this.value = '';
         this.input.value = '';
+        this.filterText = '';
         this.lastCheckboxIndex = -1;
         this._renderMenu();
         this.onChange(this.value, this.selectedSet);

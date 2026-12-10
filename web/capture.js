@@ -109,7 +109,10 @@ export function filterCapturedFrames(frames, filters = {}, wasm = null) {
   const nodeMatch = filters.nodeMatch || 'either'; // 'src' | 'dst' | 'either'
   const trafficType = filters.trafficType || 'all'; // 'all' | 'message' | 'request' | 'response' | 'anonymous'
   const dirFilter = filters.dir || 'all'; // 'all' | 'rx' | 'tx'
+  const dtidSet = filters.dtidSet instanceof Set && filters.dtidSet.size > 0 && !filters.dtidAll
+    ? filters.dtidSet : null;
   const dtidFilter = (filters.dtidQuery || '').trim().toLowerCase();
+  const dtidIsAll = Boolean(filters.dtidAll) || dtidFilter === 'all' || dtidFilter === '*';
 
   return frames.filter((f) => {
     if (dirFilter !== 'all' && f.dir !== dirFilter) return false;
@@ -143,7 +146,10 @@ export function filterCapturedFrames(frames, filters = {}, wasm = null) {
       }
     }
 
-    if (dtidFilter) {
+    if (dtidSet) {
+      const typeDef = wasm ? wasm.lookupByTransfer(idInfo.transferKind, idInfo.dtid) : null;
+      if (!typeDef || !dtidSet.has(typeDef.name)) return false;
+    } else if (dtidFilter && !dtidIsAll) {
       const typeDef = wasm ? wasm.lookupByTransfer(idInfo.transferKind, idInfo.dtid) : null;
       const hay = `${idInfo.dtid} ${typeDef ? typeDef.name.toLowerCase() : ''}`;
       if (!hay.includes(dtidFilter)) return false;

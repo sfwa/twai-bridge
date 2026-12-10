@@ -109,6 +109,18 @@ await test('CaptureStore persists to localStorage, restores, filters by time/nod
   const byName = filterCapturedFrames(restoredStore.frames, { dtidQuery: 'RawCommand' }, dc);
   assert.equal(byName.length, 1);
 
+  // Multi-select dtidSet + dtidAll filtering
+  const byMultiType = filterCapturedFrames(restoredStore.frames, {
+    dtidSet: new Set(['uavcan.protocol.NodeStatus', 'uavcan.equipment.esc.RawCommand']),
+    dtidAll: false,
+  }, dc);
+  assert.equal(byMultiType.length, 3);
+  const byAllTypes = filterCapturedFrames(restoredStore.frames, {
+    dtidSet: new Set(['uavcan.protocol.NodeStatus']),
+    dtidAll: true,
+  }, dc);
+  assert.equal(byAllTypes.length, 4);
+
   // NDJSON and JSON export -> parse round-trip
   const ndjson = exportCaptureNdjson(restoredStore.frames, { codec: 'sfwa' });
   const parsedNd = parseCaptureVector(ndjson, dc);

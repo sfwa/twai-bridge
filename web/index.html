@@ -96,7 +96,7 @@
       <label><input type="checkbox" id="chk-autoscroll" checked> Auto-scroll</label>
     </div>
 
-    <div class="grid-split">
+    <div class="stack">
       <div class="table-wrap" id="mon-table-wrap">
         <table class="data-table">
           <thead id="mon-thead"></thead>
@@ -120,13 +120,13 @@
 
   <!-- ==================== TAB 2: NODES ==================== -->
   <section class="tab-panel" id="tab-nodes">
-    <div class="nodes-layout" id="nodes-layout">
+    <div class="stack" id="nodes-layout">
       <div class="card">
         <div class="card-head">
           <h3 class="card-title">Online Nodes (uavcan.protocol.NodeStatus)</h3>
           <span class="muted" style="font-size:12px">Click a node to inspect info, parameters, restart, or flash firmware</span>
         </div>
-        <div class="table-wrap" style="max-height:480px">
+        <div class="table-wrap" style="max-height:420px">
           <table class="data-table">
             <thead>
               <tr>
@@ -149,9 +149,8 @@
           <h3 class="card-title" id="insp-title">Node Inspector</h3>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
             <button class="btn btn-sm" id="btn-insp-refresh">GetNodeInfo</button>
-            <button class="btn btn-sm btn-primary" id="btn-insp-fw">Update Firmware</button>
+            <button class="btn btn-sm" id="btn-insp-fw">Update Firmware</button>
             <button class="btn btn-sm btn-danger" id="btn-insp-restart">Restart Node</button>
-            <button class="btn btn-sm" id="btn-insp-close" title="Close Node Inspector">×</button>
           </div>
         </div>
         <div id="insp-info"></div>
@@ -273,7 +272,7 @@
 
   <!-- ==================== TAB 5: FIRMWARE UPDATE ==================== -->
   <section class="tab-panel" id="tab-firmware">
-    <div class="grid-2">
+    <div class="grid-2 equal-height">
       <div class="card stack">
         <div class="card-head" style="margin-bottom:0">
           <h3 class="card-title">Remote DroneCAN Firmware Update</h3>
@@ -298,7 +297,6 @@
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button class="btn btn-primary" id="btn-fw-start" disabled>Start Firmware Update</button>
           <button class="btn btn-danger" id="btn-fw-abort" disabled>Abort</button>
-          <button class="btn" id="btn-fw-sample" title="Stage a synthetic 4 KiB firmware image for testing with Demo Bus">Load 4 KiB Sample Image</button>
         </div>
 
         <div>
@@ -320,7 +318,7 @@
         <div class="card-head" style="margin-bottom:0">
           <h3 class="card-title">Update Transfer Log</h3>
         </div>
-        <pre class="code-box" id="fw-log" style="min-height:360px;max-height:480px">Select a target node and firmware binary to begin.</pre>
+        <pre class="code-box fw-log-box" id="fw-log">Select a target node and firmware binary to begin.</pre>
       </div>
     </div>
   </section>
@@ -575,8 +573,8 @@
 
       <div class="toolbar" style="margin-bottom:0">
         <div class="toolbar-field">
-          <span>Node</span>
-          <div id="plot-node-combo" style="width:130px"></div>
+          <span>Nodes</span>
+          <div id="plot-node-combo" style="width:165px"></div>
         </div>
         <div class="toolbar-field">
           <span>Type</span>
@@ -587,7 +585,6 @@
           <div id="plot-field-combo" style="width:230px"></div>
         </div>
         <button class="btn btn-primary btn-sm" id="btn-plot-add">Add Trace</button>
-        <button class="btn btn-sm" id="btn-plot-preset">Demo Airspeed + ESC</button>
       </div>
 
       <div id="plot-legend" style="display:flex;gap:8px;flex-wrap:wrap"></div>
