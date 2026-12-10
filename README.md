@@ -1,20 +1,20 @@
 # twai-bridge
 
-DroneCAN / WiFi / USB bridge for ESP32-C3 (`thiemar/mucore`) with an embedded, pre-compressed, dual-codec WebAssembly GUI.
+DroneCAN / WiFi / USB bridge for ESP32-C3 (`thiemar/mucore`) with an embedded, pre-compressed `sfwa-dronecan` WebAssembly GUI.
 
-> **Current status:** Only the Web GUI, dual-codec WASM core (`sfwa-dronecan` + `libcanard`), pre-compressed flash asset builder, and local UDP-multicast development bridge are implemented in this repository. ESP32-C3 firmware integration (using the separate `thiemar/mucore` ESP32-C3 port) will consume the generated `dist/web_assets.h` and implement the HTTP/WebSocket/UDP contract in [docs/protocol.md](docs/protocol.md).
+> **Current status:** Only the Web GUI, `sfwa-dronecan` WASM core, pre-compressed flash asset builder, and local UDP-multicast development bridge are implemented in this repository. ESP32-C3 firmware integration (using the separate `thiemar/mucore` ESP32-C3 port) will consume the generated `dist/web_assets.h` and implement the HTTP/WebSocket/UDP contract in [docs/protocol.md](docs/protocol.md).
 
 ## Highlights
 
-- **Zero-import dual-codec WebAssembly core (`build/twai_bridge.wasm`, ~56 KiB raw / ~26 KiB gzipped):**
-  - Compiles both unmodified **`sfwa-dronecan`** C11 core and unmodified upstream **`libcanard`** into a single freestanding `wasm32` module with zero external imports.
+- **Zero-import `sfwa-dronecan` WebAssembly core (`build/twai_bridge.wasm`, ~41 KiB raw / ~20 KiB gzipped):**
+  - Compiles unmodified **`sfwa-dronecan`** C11 core into a single freestanding `wasm32` module with zero external imports.
   - Bundles the complete **DCSB v4** binary schema for all **147 standard DroneCAN DSDL types** (`uavcan`, `dronecan`, `ardupilot`, `com`, `cuav`, `mppt`) plus named DSDL constants.
   - Implements DroneCAN Chapter 4.2 UDP packet framing (`MAGIC 0x2934` + CRC-16-CCITT-FALSE) and timestamped bridge envelopes (`0x2935`).
-- **Pre-compressed single-file flash output (`dist/index.html.gz`, ~87 KiB):**
+- **Pre-compressed single-file flash output (`dist/index.html.gz`, ~78 KiB):**
   - SFWA-branded UI aligned with [sfwa-qa.e76.ch](https://sfwa-qa.e76.ch) (`#FF8000` Signal Orange, `#242620` Charcoal, light/dark themes, zero external font/CDN dependencies).
   - Inlines CSS, bundled JS, DSDL constants, and the base64 WASM archive into `dist/index.html`, pre-compressed to `dist/index.html.gz` and exported as a C byte array in `dist/web_assets.h`.
 - **PyDroneCAN GUI feature parity in the browser:**
-  - **Bus Monitor & Packet Dissector:** Live CAN frame and reassembled transfer sniffer with encoded UDP/CAN breakdown, YAML decoded view, and side-by-side **`sfwa-dronecan` vs `libcanard` codec comparison**.
+  - **Bus Monitor & Packet Dissector:** Live CAN frame and reassembled transfer sniffer with encoded UDP/CAN breakdown and decoded YAML view with DSDL constant annotations.
   - **Nodes, Parameters & Bridge Control:** Online node monitor (`NodeStatus` + automatic `GetNodeInfo`), remote parameter editor (`param.GetSet` / `ExecuteOpcode`), `RestartNode`, `LogMessage` console, dynamic node ID allocation table, and runtime bridge role config (`allocator` / `static` / `dynamic`).
   - **Remote Firmware Updates:** Built-in browser `uavcan.protocol.file.{GetInfo,Read}` file server and `BeginFirmwareUpdate` workflow with live progress bar and transfer log.
   - **Traffic Injector:** Schema-driven field editor + raw JSON editor + live wire/UDP preview for all 147 DSDL types, single-shot or multi-job periodic transmit.

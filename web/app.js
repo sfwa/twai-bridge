@@ -18,8 +18,6 @@ import {
 } from './protocol.js';
 import { BridgeTransport, defaultBridgeHost } from './transport.js';
 import {
-  CODEC_LIBCANARD,
-  CODEC_SFWA,
   DroneCanWasm,
   TRANSFER_MESSAGE,
   TRANSFER_REQUEST,
@@ -145,17 +143,15 @@ async function boot() {
   const wasm = await DroneCanWasm.fromBytes(wasmBytes, constants);
 
   $('wasm-badge').textContent = `WASM ${fmtBytes(wasmBytes.length)} (${source}) · ${wasm.schema.types.length} types`;
-  $('foot-stats').textContent = `${wasm.schema.types.length} DSDL types · sfwa-dronecan + libcanard`;
+  $('foot-stats').textContent = `${wasm.schema.types.length} DSDL types · sfwa-dronecan`;
 
   const state = {
-    codec: CODEC_SFWA,
-    dualCompare: true,
     localNodeId: 127,
     bridgeStatus: null,
     activeTab: 'monitor',
     monPaused: false,
     monView: 'frames', // 'frames' | 'transfers'
-    dissectorTab: 'decoded', // 'decoded' | 'encoded' | 'diff'
+    dissectorTab: 'decoded', // 'decoded' | 'encoded'
     selectedRow: null, // { kind: 'frame'|'transfer', item }
     selectedNodeId: null,
     rxCount: 0,
@@ -191,7 +187,6 @@ async function boot() {
   let proto;
 
   const sendTransfer = ({
-    codec,
     type,
     transferKind,
     srcNodeId,
@@ -202,7 +197,7 @@ async function boot() {
     payload,
   }) => {
     const nowUs = BigInt(Date.now()) * 1000n;
-    const txFrames = wasm.segmentTransfer(codec, {
+    const txFrames = wasm.segmentTransfer({
       type,
       transferKind,
       srcNodeId,
@@ -231,7 +226,6 @@ async function boot() {
 
   proto = new DroneCanProtocolManager(wasm, {
     sendTransfer,
-    getCodec: () => state.codec,
     getLocalNodeId: () => state.localNodeId,
     onUpdate: (what) => {
       if (what === 'firmware') renderFirmwarePanel();
@@ -293,8 +287,6 @@ async function boot() {
       tail,
       transfer: null,
       decoded: null,
-      altDecoded: null,
-      codecDiff: false,
     };
 
     if (!fromReplay) {
@@ -302,42 +294,20 @@ async function boot() {
       state.dirtyCapture = true;
     }
 
-    // Feed into WASM transport state machine (both engines when dualCompare is enabled).
-    const mask = state.dualCompare ? 0b11 : (1 << state.codec);
-    const { transfers } = wasm.rxFrame(mask, frame);
+    const { transfers } = wasm.rxFrame(frame);
+    const chosen = transfers.length ? transfers[transfers.length - 1] : null;
 
-    let primaryXfer = null;
-    let altXfer = null;
-    for (const x of transfers) {
-      if (x.codec === state.codec) primaryXfer = x;
-      else altXfer = x;
-    }
-
-    if (primaryXfer || altXfer) {
-      const chosen = primaryXfer || altXfer;
-      const decPrimary = wasm.decodeTransfer(state.codec, chosen);
-      const altCodec = state.codec === CODEC_SFWA ? CODEC_LIBCANARD : CODEC_SFWA;
-      const decAlt = state.dualCompare ? wasm.decodeTransfer(altCodec, altXfer || chosen) : null;
-      const hasDiff = Boolean(
-        decAlt && (
-          decPrimary.ok !== decAlt.ok ||
-          (decPrimary.ok && decAlt.ok && JSON.stringify(decPrimary.value) !== JSON.stringify(decAlt.value))
-        )
-      );
-
+    if (chosen) {
+      const dec = wasm.decodeTransfer(chosen);
       frameItem.transfer = chosen;
-      frameItem.decoded = decPrimary;
-      frameItem.altDecoded = decAlt;
-      frameItem.codecDiff = hasDiff;
+      frameItem.decoded = dec;
 
       const xferRecord = {
         seq: ++state.transferCount,
         dir: frame.dir,
         transfer: chosen,
-        typeName: decPrimary.type ? decPrimary.type.name : `DTID ${chosen.dtid}`,
-        decoded: decPrimary,
-        altDecoded: decAlt,
-        codecDiff: hasDiff,
+        typeName: dec.type ? dec.type.name : `DTID ${chosen.dtid}`,
+        decoded: dec,
         frame: frameItem,
       };
       if (!state.monPaused) {
@@ -348,12 +318,12 @@ async function boot() {
       }
 
       // Feed protocol services & demo bus & plotter
-      if (decPrimary.ok) {
-        proto.onDecodedTransfer(chosen, decPrimary, Date.now());
+      if (dec.ok) {
+        proto.onDecodedTransfer(chosen, dec, Date.now());
         if (fromTx) {
-          transport.notifyDemoTransfer(chosen, decPrimary);
+          transport.notifyDemoTransfer(chosen, dec);
         }
-        recordPlotPoints(chosen, decPrimary);
+        recordPlotPoints(chosen, dec);
       }
     }
 
@@ -449,7 +419,6 @@ async function boot() {
       const rows = slice.map((f) => {
         const sel = state.selectedRow && state.selectedRow.kind === 'frame' && state.selectedRow.item === f ? ' selected' : '';
         const dirPill = f.dir === 'tx' ? '<span class="pill pill-accent">TX</span>' : '<span class="pill pill-info">RX</span>';
-        const diffTag = f.codecDiff ? ' <span class="pill pill-warn">DIFF</span>' : '';
         const kindTag = f.idInfo.transferKind === TRANSFER_REQUEST ? ' [Req]'
           : (f.idInfo.transferKind === TRANSFER_RESPONSE ? ' [Resp]' : '');
         const dstStr = f.idInfo.isService ? String(f.idInfo.dstNodeId) : '—';
@@ -462,7 +431,7 @@ async function boot() {
           `<td class="mono muted">${esc(bytesToAscii(f.data))}</td>` +
           `<td class="mono">${f.idInfo.srcNodeId}</td>` +
           `<td class="mono">${dstStr}</td>` +
-          `<td><span class="dt-badge" style="${dtidBadgeStyle(f.idInfo.dtid)}">${esc(f.typeName)}${kindTag}</span>${diffTag}</td>` +
+          `<td><span class="dt-badge" style="${dtidBadgeStyle(f.idInfo.dtid)}">${esc(f.typeName)}${kindTag}</span></td>` +
           '</tr>';
       }).join('');
       tbody.innerHTML = rows || '<tr><td colspan="9" class="muted" style="text-align:center;padding:20px">No CAN frames yet. Connect to a bridge or click <strong>Demo Bus</strong>.</td></tr>';
@@ -477,7 +446,6 @@ async function boot() {
         const dirPill = x.dir === 'tx' ? '<span class="pill pill-accent">TX</span>' : '<span class="pill pill-info">RX</span>';
         const kLbl = x.transfer.transferKind === TRANSFER_MESSAGE ? 'MSG' : (x.transfer.transferKind === TRANSFER_REQUEST ? 'REQ' : 'RESP');
         const dstStr = x.transfer.transferKind === TRANSFER_MESSAGE ? 'All' : String(x.transfer.destination);
-        const diffTag = x.codecDiff ? ' <span class="pill pill-warn">DIFF</span>' : '';
         const summary = x.decoded.ok ? summarizeValue(x.decoded.value) : `(${x.decoded.error})`;
         return `<tr class="${sel}" data-xseq="${x.seq}">` +
           `<td>${dirPill}</td>` +
@@ -487,7 +455,7 @@ async function boot() {
           `<td class="mono">${x.transfer.source}→${dstStr}</td>` +
           `<td class="mono">${x.transfer.transferId}</td>` +
           `<td class="mono">${x.transfer.payload.length} B</td>` +
-          `<td><span class="dt-badge" style="${dtidBadgeStyle(x.transfer.dtid)}">${esc(x.typeName)}</span>${diffTag}</td>` +
+          `<td><span class="dt-badge" style="${dtidBadgeStyle(x.transfer.dtid)}">${esc(x.typeName)}</span></td>` +
           `<td class="mono muted" style="max-width:340px;overflow:hidden;text-overflow:ellipsis">${esc(summary)}</td>` +
           '</tr>';
       }).join('');
@@ -511,13 +479,12 @@ async function boot() {
     const item = state.selectedRow.item;
     const frame = isFrame ? item : item.frame;
     const transfer = isFrame ? item.transfer : item.transfer;
-    const activeCodecName = state.codec === CODEC_SFWA ? 'sfwa-dronecan' : 'libcanard';
 
     const idInfo = frame.idInfo;
     const kindName = idInfo.transferKind === TRANSFER_MESSAGE ? 'Message'
       : (idInfo.transferKind === TRANSFER_REQUEST ? 'Service Request' : 'Service Response');
     metaEl.innerHTML =
-      `<span class="pill pill-accent">${esc(activeCodecName)}</span> ` +
+      `<span class="pill pill-accent">sfwa-dronecan</span> ` +
       `<strong>${esc(item.typeName)}</strong> · ${kindName} · DTID <code>${idInfo.dtid}</code> · ` +
       `Src <code>${idInfo.srcNodeId}</code>` + (idInfo.isService ? ` → Dst <code>${idInfo.dstNodeId}</code>` : '') +
       ` · Pri <code>${idInfo.priority}</code>`;
@@ -551,25 +518,7 @@ async function boot() {
       return;
     }
 
-    const decSfwa = wasm.decodeTransfer(CODEC_SFWA, transfer);
-    const decCanard = wasm.decodeTransfer(CODEC_LIBCANARD, transfer);
-
-    if (state.dissectorTab === 'diff') {
-      const same = decSfwa.ok === decCanard.ok &&
-        (!decSfwa.ok || JSON.stringify(decSfwa.value) === JSON.stringify(decCanard.value));
-      const fmtRes = (d) => d.ok
-        ? wasm.formatYaml(d.type, d.part, d.value) + `\n\n# ${d.bytesUsed} B used, ${d.bits} bits`
-        : `DECODE FAILED: ${d.error} (code ${d.errorCode ?? '?'})`;
-      bodyEl.innerHTML =
-        `<div class="mb-8">${same ? '<span class="pill pill-pass">IDENTICAL OUTPUT</span>' : '<span class="pill pill-warn">CODEC DIVERGENCE DETECTED</span>'}</div>` +
-        `<div class="diff-grid">` +
-        `<div><div class="muted" style="font-size:11.5px;margin-bottom:4px"><strong>sfwa-dronecan</strong> ${decSfwa.ok ? '<span class="pill pill-pass">OK</span>' : '<span class="pill pill-fail">ERR</span>'}</div><pre class="code-box">${esc(fmtRes(decSfwa))}</pre></div>` +
-        `<div><div class="muted" style="font-size:11.5px;margin-bottom:4px"><strong>libcanard</strong> ${decCanard.ok ? '<span class="pill pill-pass">OK</span>' : '<span class="pill pill-fail">ERR</span>'}</div><pre class="code-box">${esc(fmtRes(decCanard))}</pre></div>` +
-        `</div>`;
-      return;
-    }
-
-    const activeDec = state.codec === CODEC_SFWA ? decSfwa : decCanard;
+    const activeDec = wasm.decodeTransfer(transfer);
     if (!activeDec.ok) {
       bodyEl.innerHTML = `<div class="pill pill-fail mb-8">Decode Error: ${esc(activeDec.error)}</div>` +
         `<pre class="code-box">Payload (${transfer.payload.length} B): ${bytesToHex(transfer.payload, ' ')}</pre>`;
@@ -1041,22 +990,21 @@ async function boot() {
     const tidIn = Number($('inj-tid').value);
     const transferKind = state.injPart === 'message' ? TRANSFER_MESSAGE
       : (state.injPart === 'request' ? TRANSFER_REQUEST : TRANSFER_RESPONSE);
-    const enc = wasm.encodePayload(state.codec, typeDef, state.injPart, state.injValue, !canfd);
+    const enc = wasm.encodePayload(typeDef, state.injPart, state.injValue, !canfd);
     return { typeDef, canfd, srcNodeId, dstNodeId, priority, tidIn, transferKind, enc };
   }
 
   function updateInjectorPreview() {
     const plan = buildInjectorPacketPlan();
-    const codecName = state.codec === CODEC_SFWA ? 'sfwa-dronecan' : 'libcanard';
     if (!plan.enc.ok) {
       $('inj-preview-badge').textContent = 'ERROR';
-      $('inj-wire-preview').textContent = `Encode failed (${codecName}): ${plan.enc.error}`;
+      $('inj-wire-preview').textContent = `Encode failed: ${plan.enc.error}`;
       return;
     }
     $('inj-preview-badge').textContent = `${plan.enc.payload.length} B · ${plan.enc.bits} b`;
     const tid = plan.tidIn >= 0 ? plan.tidIn : 0;
     try {
-      const frames = wasm.segmentTransfer(state.codec, {
+      const frames = wasm.segmentTransfer({
         type: plan.typeDef,
         transferKind: plan.transferKind,
         srcNodeId: plan.srcNodeId,
@@ -1068,7 +1016,7 @@ async function boot() {
         nowUs: 0n,
       });
       const lines = [
-        `Codec:   ${codecName} (${plan.canfd ? 'CAN FD / TAO off' : 'Classic CAN / TAO on'})`,
+        `Codec:   sfwa-dronecan (${plan.canfd ? 'CAN FD / TAO off' : 'Classic CAN / TAO on'})`,
         `Type:    ${plan.typeDef.name} (DTID ${plan.typeDef.dtid}, Sig 0x${plan.typeDef.signature.toString(16).toUpperCase().padStart(16, '0')})`,
         `Payload: ${plan.enc.payload.length} B (${plan.enc.bits} bits) -> ${bytesToHex(plan.enc.payload, ' ')}`,
         `Frames:  ${frames.length}`,
@@ -1093,7 +1041,6 @@ async function boot() {
     const tid = plan.tidIn >= 0 ? plan.tidIn : proto.nextTid(`inj:${plan.transferKind}:${plan.typeDef.dtid}:${plan.srcNodeId}:${plan.dstNodeId}`);
     try {
       sendTransfer({
-        codec: state.codec,
         type: plan.typeDef,
         transferKind: plan.transferKind,
         srcNodeId: plan.srcNodeId,
@@ -1346,17 +1293,6 @@ async function boot() {
   });
   $('btn-disconnect').addEventListener('click', () => transport.disconnect());
 
-  const setCodec = (c) => {
-    state.codec = c;
-    $('codec-sfwa').classList.toggle('active', c === CODEC_SFWA);
-    $('codec-canard').classList.toggle('active', c === CODEC_LIBCANARD);
-    renderDissector();
-    updateInjectorPreview();
-    toast(`Active codec switched to ${c === CODEC_SFWA ? 'sfwa-dronecan' : 'libcanard'}`, 'ok');
-  };
-  $('codec-sfwa').addEventListener('click', () => setCodec(CODEC_SFWA));
-  $('codec-canard').addEventListener('click', () => setCodec(CODEC_LIBCANARD));
-
   $('gui-node-id').addEventListener('change', () => {
     const v = Math.max(0, Math.min(127, parseInt($('gui-node-id').value, 10) || 0));
     state.localNodeId = v;
@@ -1412,36 +1348,6 @@ async function boot() {
     $(id).addEventListener('input', renderMonitor);
     $(id).addEventListener('change', renderMonitor);
   });
-  $('chk-compare').addEventListener('change', () => {
-    state.dualCompare = $('chk-compare').checked;
-  });
-
-  $('btn-inject-edge').addEventListener('click', () => {
-    // Inject an empty classic-CAN uavcan.equipment.actuator.ArrayCommand (DTID 1010)
-    // which sfwa-dronecan decodes cleanly as {commands:[]} while libcanard+dsdlc rejects!
-    const nowUs = BigInt(Date.now()) * 1000n;
-    const frames = wasm.segmentTransfer(CODEC_SFWA, {
-      type: 'uavcan.equipment.actuator.ArrayCommand',
-      transferKind: TRANSFER_MESSAGE,
-      srcNodeId: 42,
-      priority: 16,
-      transferId: proto.nextTid('edge:1010'),
-      canfd: false,
-      payload: new Uint8Array(0),
-      nowUs,
-    });
-    for (const f of frames) {
-      ingestFrame({ ...f, dir: 'rx' });
-    }
-    state.selectedRow = { kind: 'frame', item: state.frames[state.frames.length - 1] };
-    state.dissectorTab = 'diff';
-    $('disp-diff').classList.add('active');
-    $('disp-decoded').classList.remove('active');
-    $('disp-encoded').classList.remove('active');
-    renderMonitor();
-    renderDissector();
-    toast('Injected empty TAO ArrayCommand — inspect Compare Codecs panel!', 'ok');
-  });
 
   $('mon-tbody').addEventListener('click', (ev) => {
     const tr = ev.target.closest('tr');
@@ -1469,12 +1375,10 @@ async function boot() {
     state.dissectorTab = t;
     $('disp-decoded').classList.toggle('active', t === 'decoded');
     $('disp-encoded').classList.toggle('active', t === 'encoded');
-    $('disp-diff').classList.toggle('active', t === 'diff');
     renderDissector();
   };
   $('disp-decoded').addEventListener('click', () => setDissectorTab('decoded'));
   $('disp-encoded').addEventListener('click', () => setDissectorTab('encoded'));
-  $('disp-diff').addEventListener('click', () => setDissectorTab('diff'));
 
   // Nodes & Bridge controls
   $('nodes-tbody').addEventListener('click', async (ev) => {
@@ -1666,7 +1570,7 @@ async function boot() {
     };
     const fire = () => {
       const typeDef = wasm.resolveType(snapshot.typeName);
-      const enc = wasm.encodePayload(state.codec, typeDef, snapshot.part, snapshot.value, !snapshot.canfd);
+      const enc = wasm.encodePayload(typeDef, snapshot.part, snapshot.value, !snapshot.canfd);
       if (enc.ok) {
         const transferKind = snapshot.part === 'message' ? TRANSFER_MESSAGE
           : (snapshot.part === 'request' ? TRANSFER_REQUEST : TRANSFER_RESPONSE);
@@ -1712,7 +1616,7 @@ async function boot() {
     renderCapturePanel();
   });
   $('btn-cap-save-now').addEventListener('click', () => {
-    const b = capture.persist(state.codec === CODEC_SFWA ? 'sfwa' : 'libcanard');
+    const b = capture.persist('sfwa');
     renderCapturePanel();
     toast(`Persisted ${capture.frames.length} frames (${fmtBytes(b)}) to localStorage`, 'ok');
   });
@@ -1732,7 +1636,7 @@ async function boot() {
     const filters = getExportFilters();
     const matched = filterCapturedFrames(capture.frames, filters, wasm);
     if (!matched.length) return toast('No frames match the selected export filters', 'err');
-    const text = exportCaptureNdjson(matched, { codec: state.codec === CODEC_SFWA ? 'sfwa' : 'libcanard', filters });
+    const text = exportCaptureNdjson(matched, { codec: 'sfwa', filters });
     downloadText(`twai-capture-${Date.now()}.ndjson`, text, 'application/x-ndjson');
     toast(`Exported ${matched.length} frames (.ndjson)`, 'ok');
   });
@@ -1740,7 +1644,7 @@ async function boot() {
     const filters = getExportFilters();
     const matched = filterCapturedFrames(capture.frames, filters, wasm);
     if (!matched.length) return toast('No frames match the selected export filters', 'err');
-    const text = exportCaptureJson(matched, { codec: state.codec === CODEC_SFWA ? 'sfwa' : 'libcanard', filters });
+    const text = exportCaptureJson(matched, { codec: 'sfwa', filters });
     downloadText(`twai-capture-${Date.now()}.json`, text, 'application/json');
     toast(`Exported ${matched.length} frames (.json)`, 'ok');
   });
@@ -1854,12 +1758,12 @@ async function boot() {
     state.fpsHistory.push(recent);
     if (state.fpsHistory.length > 60) state.fpsHistory.shift();
     drawFpsSparkline();
-    capture.persist(state.codec === CODEC_SFWA ? 'sfwa' : 'libcanard');
+    capture.persist('sfwa');
     if (state.activeTab === 'capture') renderCapturePanel();
   }, 1000);
 
   window.addEventListener('beforeunload', () => {
-    capture.persist(state.codec === CODEC_SFWA ? 'sfwa' : 'libcanard');
+    capture.persist('sfwa');
   });
 
   // Initial renders

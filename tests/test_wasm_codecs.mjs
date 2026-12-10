@@ -4,11 +4,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
-  CODEC_LIBCANARD,
-  CODEC_SFWA,
   DroneCanWasm,
   TRANSFER_MESSAGE,
-  TRANSFER_REQUEST,
   TRANSFER_RESPONSE,
   bytesToHex,
   decodeCanId,
@@ -28,7 +25,7 @@ async function test(name, fn) {
 
 const dc = await DroneCanWasm.fromBytes(wasmBytes, constants);
 
-console.log('Running WASM dual-codec & transport verification suite...');
+console.log('Running sfwa-dronecan WASM codec & transport verification suite...');
 
 await test('schema loads all 147 standard types with metadata and constants', () => {
   assert.equal(dc.schema.types.length, 147);
@@ -89,7 +86,7 @@ await test('DroneCAN Chapter 4.2 UDP pack/unpack round-trip (classic, CAN FD, ti
   assert.equal(fdOut.data.length, 16);
 });
 
-await test('sfwa-dronecan and libcanard match byte-for-byte on standard messages and services', () => {
+await test('sfwa-dronecan encodes and decodes standard messages and services (classic & CAN FD)', () => {
   const cases = [
     {
       type: 'uavcan.protocol.NodeStatus',
@@ -116,7 +113,7 @@ await test('sfwa-dronecan and libcanard match byte-for-byte on standard messages
       part: 'response',
       val: {
         status: { uptime_sec: 600, health: 0, mode: 0, sub_mode: 0, vendor_specific_status_code: 0 },
-        software_version: { major: 1, minor: 4, optional_field_flags: 3, vcs_commit: 0xDEADBEEF, image_crc: '1234567890123456' },
+        software_version: { major: 1, minor: 4, optional_field_flags: 3, vcs_commit: 0xDEADBEEF, image_crc: '12345678901234567890' },
         hardware_version: {
           major: 2,
           minor: 1,
@@ -130,56 +127,56 @@ await test('sfwa-dronecan and libcanard match byte-for-byte on standard messages
 
   for (const tao of [true, false]) {
     for (const c of cases) {
-      const eSfwa = dc.encodePayload(CODEC_SFWA, c.type, c.part, c.val, tao);
-      const eCanard = dc.encodePayload(CODEC_LIBCANARD, c.type, c.part, c.val, tao);
-      assert.equal(eSfwa.ok, true, `sfwa encode ${c.type}`);
-      assert.equal(eCanard.ok, true, `canard encode ${c.type}`);
-      assert.equal(bytesToHex(eSfwa.payload), bytesToHex(eCanard.payload), `wire bytes ${c.type} tao=${tao}`);
-
-      const dSfwa = dc.decodePayload(CODEC_SFWA, c.type, c.part, eSfwa.payload, tao);
-      const dCanard = dc.decodePayload(CODEC_LIBCANARD, c.type, c.part, eCanard.payload, tao);
-      assert.equal(dSfwa.ok, true, `sfwa decode ${c.type}`);
-      assert.equal(dCanard.ok, true, `canard decode ${c.type}`);
-      assert.deepEqual(dSfwa.value, dCanard.value, `decoded object ${c.type} tao=${tao}`);
+      const enc = dc.encodePayload(c.type, c.part, c.val, tao);
+      assert.equal(enc.ok, true, `encode ${c.type}`);
+      const dec = dc.decodePayload(c.type, c.part, enc.payload, tao);
+      assert.equal(dec.ok, true, `decode ${c.type}`);
+      assert.deepEqual(dec.value, c.val, `round-trip ${c.type} tao=${tao}`);
     }
   }
 });
 
-await test('sfwa-dronecan vs libcanard documented codec divergences behave faithfully', () => {
-  // 1. Saturated integer clamping (sfwa) vs bit-masking (libcanard) on int14 esc.RawCommand.cmd:
-  // int14 range is [-8192, 8191]; 10000 clamps to 8191 in sfwa, wraps to 10000 - 16384 = -6384 in libcanard.
-  const eSfwa = dc.encodePayload(CODEC_SFWA, 'uavcan.equipment.esc.RawCommand', 'message', { cmd: [10000] }, true);
-  const eCanard = dc.encodePayload(CODEC_LIBCANARD, 'uavcan.equipment.esc.RawCommand', 'message', { cmd: [10000] }, true);
-  assert.equal(eSfwa.ok, true);
-  assert.equal(eCanard.ok, true);
-  assert.notEqual(bytesToHex(eSfwa.payload), bytesToHex(eCanard.payload));
-  assert.equal(dc.decodePayload(CODEC_SFWA, 'uavcan.equipment.esc.RawCommand', 'message', eSfwa.payload, true).value.cmd[0], 8191);
-  assert.equal(dc.decodePayload(CODEC_SFWA, 'uavcan.equipment.esc.RawCommand', 'message', eCanard.payload, true).value.cmd[0], -6384);
+await test('sfwa-dronecan spec conformance: saturated clamping, empty TAO struct array, trailing bytes, deduplication', () => {
+  // Saturated int14 clamps out-of-range value 10000 to 8191.
+  const encSat = dc.encodePayload('uavcan.equipment.esc.RawCommand', 'message', { cmd: [10000, -10000] }, true);
+  assert.equal(encSat.ok, true);
+  assert.deepEqual(
+    dc.decodePayload('uavcan.equipment.esc.RawCommand', 'message', encSat.payload, true).value.cmd,
+    [8191, -8192]
+  );
 
-  // 2. Empty TAO array of structs (uavcan.equipment.actuator.ArrayCommand):
-  // sfwa accepts 0-byte payload, libcanard+dsdlc rejects it due to (payload_len*8)-7 underflow.
-  const empty = new Uint8Array(0);
-  const dSfwaEmpty = dc.decodePayload(CODEC_SFWA, 'uavcan.equipment.actuator.ArrayCommand', 'message', empty, true);
-  const dCanardEmpty = dc.decodePayload(CODEC_LIBCANARD, 'uavcan.equipment.actuator.ArrayCommand', 'message', empty, true);
-  assert.equal(dSfwaEmpty.ok, true);
-  assert.deepEqual(dSfwaEmpty.value, { commands: [] });
-  assert.equal(dCanardEmpty.ok, false);
+  // Empty TAO array of structs decodes cleanly.
+  const decEmpty = dc.decodePayload('uavcan.equipment.actuator.ArrayCommand', 'message', new Uint8Array(0), true);
+  assert.equal(decEmpty.ok, true);
+  assert.deepEqual(decEmpty.value, { commands: [] });
 
-  // 3. Classic CAN trailing payload bytes: sfwa accepts, libcanard+dsdlc rejects.
-  const nsEnc = dc.encodePayload(CODEC_SFWA, 'uavcan.protocol.NodeStatus', 'message', {
+  // Classic CAN trailing bytes are accepted.
+  const nsEnc = dc.encodePayload('uavcan.protocol.NodeStatus', 'message', {
     uptime_sec: 1, health: 0, mode: 0, sub_mode: 0, vendor_specific_status_code: 0,
   }, true);
   const padded = new Uint8Array(nsEnc.payload.length + 1);
   padded.set(nsEnc.payload);
-  assert.equal(dc.decodePayload(CODEC_SFWA, 'uavcan.protocol.NodeStatus', 'message', padded, true).ok, true);
-  assert.equal(dc.decodePayload(CODEC_LIBCANARD, 'uavcan.protocol.NodeStatus', 'message', padded, true).ok, false);
+  assert.equal(dc.decodePayload('uavcan.protocol.NodeStatus', 'message', padded, true).ok, true);
+
+  // Duplicate single-frame transfers are deduplicated per Ch. 4.1.
+  dc.resetTransport();
+  const frames = dc.segmentTransfer({
+    type: 'uavcan.protocol.NodeStatus',
+    transferKind: TRANSFER_MESSAGE,
+    srcNodeId: 42,
+    priority: 24,
+    transferId: 3,
+    payload: nsEnc.payload,
+    nowUs: 1000000n,
+  });
+  assert.equal(dc.rxFrame({ canId: frames[0].canId, data: frames[0].data, timestampUs: 1000000n }).transfers.length, 1);
+  assert.equal(dc.rxFrame({ canId: frames[0].canId, data: frames[0].data, timestampUs: 1000500n }).transfers.length, 0);
 });
 
-await test('multi-frame classic & CAN FD segmentation + promiscuous dual-engine reassembly', () => {
+await test('multi-frame classic & CAN FD segmentation + promiscuous service reassembly', () => {
   dc.resetTransport();
   dc.setNodeId(127);
 
-  // Send a multi-frame GetNodeInfo.Response from node 42 -> node 10 (neither is local node 127!).
   const gniObj = {
     status: { uptime_sec: 99, health: 0, mode: 0, sub_mode: 0, vendor_specific_status_code: 7 },
     software_version: { major: 2, minor: 3, optional_field_flags: 1, vcs_commit: 0xCAFEBABE, image_crc: 0 },
@@ -190,10 +187,10 @@ await test('multi-frame classic & CAN FD segmentation + promiscuous dual-engine 
     },
     name: Array.from(Buffer.from('org.sfwa.globalnav')),
   };
-  const enc = dc.encodePayload(CODEC_SFWA, 'uavcan.protocol.GetNodeInfo', 'response', gniObj, true);
+  const enc = dc.encodePayload('uavcan.protocol.GetNodeInfo', 'response', gniObj, true);
   assert.equal(enc.ok, true);
 
-  const frames = dc.segmentTransfer(CODEC_SFWA, {
+  const frames = dc.segmentTransfer({
     type: 'uavcan.protocol.GetNodeInfo',
     transferKind: TRANSFER_RESPONSE,
     srcNodeId: 42,
@@ -213,8 +210,7 @@ await test('multi-frame classic & CAN FD segmentation + promiscuous dual-engine 
     assert.equal(idInfo.isService, true);
     assert.equal(idInfo.srcNodeId, 42);
     assert.equal(idInfo.dstNodeId, 10);
-    // Feed into BOTH sfwa (bit 0) and libcanard (bit 1) simultaneously!
-    const res = dc.rxFrame(0b11, {
+    const res = dc.rxFrame({
       canId: f.canId,
       extended: true,
       canfd: false,
@@ -223,18 +219,12 @@ await test('multi-frame classic & CAN FD segmentation + promiscuous dual-engine 
     });
     completed.push(...res.transfers);
   }
-  assert.equal(completed.length, 2, 'both sfwa and libcanard must complete promiscuous service transfer');
-  assert.equal(completed[0].codec, CODEC_SFWA);
-  assert.equal(completed[1].codec, CODEC_LIBCANARD);
+  assert.equal(completed.length, 1);
   assert.equal(completed[0].destination, 10);
-  assert.equal(completed[1].destination, 10);
 
-  const d0 = dc.decodeTransfer(CODEC_SFWA, completed[0]);
-  const d1 = dc.decodeTransfer(CODEC_LIBCANARD, completed[1]);
-  assert.equal(d0.ok, true);
-  assert.equal(d1.ok, true);
-  assert.equal(Buffer.from(d0.value.name).toString(), 'org.sfwa.globalnav');
-  assert.deepEqual(d0.value, d1.value);
+  const dec = dc.decodeTransfer(completed[0]);
+  assert.equal(dec.ok, true);
+  assert.equal(Buffer.from(dec.value.name).toString(), 'org.sfwa.globalnav');
 });
 
 await test('YAML formatter emits enum annotations and readable ASCII byte arrays', () => {

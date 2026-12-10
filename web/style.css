@@ -599,17 +599,6 @@ canvas.plot-canvas {
   border-radius: 7px;
 }
 
-.diff-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px;
-  margin-top: 8px;
-}
-
-@media (max-width: 720px) {
-  .diff-grid { grid-template-columns: 1fr; }
-}
-
 .toast-bar {
   position: fixed;
   right: 16px;

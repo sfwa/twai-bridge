@@ -16,7 +16,6 @@ import {
   DroneCanProtocolManager,
 } from '../web/protocol.js';
 import {
-  CODEC_SFWA,
   DroneCanWasm,
   TRANSFER_MESSAGE,
   TRANSFER_REQUEST,
@@ -49,8 +48,8 @@ await test('CaptureStore persists to localStorage, restores, filters by time/nod
   const store = new CaptureStore(storage, { maxFrames: 500, budgetBytes: 200000 });
 
   const makeMsgFrame = (src, typeName, val, tsUs, tid) => {
-    const enc = dc.encodePayload(CODEC_SFWA, typeName, 'message', val, true);
-    const segs = dc.segmentTransfer(CODEC_SFWA, {
+    const enc = dc.encodePayload(typeName, 'message', val, true);
+    const segs = dc.segmentTransfer({
       type: typeName,
       transferKind: TRANSFER_MESSAGE,
       srcNodeId: src,
@@ -63,8 +62,8 @@ await test('CaptureStore persists to localStorage, restores, filters by time/nod
   };
 
   const makeReqFrame = (src, dst, typeName, val, tsUs, tid) => {
-    const enc = dc.encodePayload(CODEC_SFWA, typeName, 'request', val, true);
-    const segs = dc.segmentTransfer(CODEC_SFWA, {
+    const enc = dc.encodePayload(typeName, 'request', val, true);
+    const segs = dc.segmentTransfer({
       type: typeName,
       transferKind: TRANSFER_REQUEST,
       srcNodeId: src,
@@ -125,9 +124,9 @@ await test('end-to-end DroneCAN NodeMonitor, ParamClient, RestartNode, and Remot
   let proto;
 
   const deliverFrame = (frame, fromTx) => {
-    const { transfers } = dc.rxFrame(1 << CODEC_SFWA, frame);
+    const { transfers } = dc.rxFrame(frame);
     for (const x of transfers) {
-      const dec = dc.decodeTransfer(CODEC_SFWA, x);
+      const dec = dc.decodeTransfer(x);
       if (dec.ok) {
         proto.onDecodedTransfer(x, dec, Date.now());
         if (fromTx) {
@@ -139,13 +138,12 @@ await test('end-to-end DroneCAN NodeMonitor, ParamClient, RestartNode, and Remot
 
   sim = new DemoBusSimulator(dc, (frame) => deliverFrame(frame, false));
   proto = new DroneCanProtocolManager(dc, {
-    sendTransfer: ({ codec, type, transferKind, srcNodeId, dstNodeId, priority, transferId, canfd, payload }) => {
-      const frames = dc.segmentTransfer(codec, {
+    sendTransfer: ({ type, transferKind, srcNodeId, dstNodeId, priority, transferId, canfd, payload }) => {
+      const frames = dc.segmentTransfer({
         type, transferKind, srcNodeId, dstNodeId, priority, transferId, canfd, payload, nowUs: BigInt(Date.now()) * 1000n,
       });
       for (const f of frames) deliverFrame({ ...f, dir: 'tx' }, true);
     },
-    getCodec: () => CODEC_SFWA,
     getLocalNodeId: () => 127,
   });
 

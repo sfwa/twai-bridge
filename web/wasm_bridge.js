@@ -1,9 +1,6 @@
-/* JS <-> WASM bridge for dual-codec (sfwa-dronecan + libcanard) DroneCAN core.
+/* JS <-> WASM bridge for the sfwa-dronecan C11 core.
  * Works identically in browsers and Node.js unit tests (zero external deps).
  */
-
-export const CODEC_SFWA = 0;
-export const CODEC_LIBCANARD = 1;
 
 export const TRANSFER_RESPONSE = 0;
 export const TRANSFER_REQUEST = 1;
@@ -340,18 +337,10 @@ export class DroneCanWasm {
     const dv = this._memDV();
     const p = this.statsPtr;
     return {
-      sfwa: {
-        rxFrames: dv.getUint32(p + 0, true),
-        rxTransfers: dv.getUint32(p + 4, true),
-        rxErrors: dv.getUint32(p + 8, true),
-        txFrames: dv.getUint32(p + 12, true),
-      },
-      libcanard: {
-        rxFrames: dv.getUint32(p + 16, true),
-        rxTransfers: dv.getUint32(p + 20, true),
-        rxErrors: dv.getUint32(p + 24, true),
-        txFrames: dv.getUint32(p + 28, true),
-      },
+      rxFrames: dv.getUint32(p + 0, true),
+      rxTransfers: dv.getUint32(p + 4, true),
+      rxErrors: dv.getUint32(p + 8, true),
+      txFrames: dv.getUint32(p + 12, true),
     };
   }
 
@@ -408,12 +397,11 @@ export class DroneCanWasm {
     return { timestampUs, canId, extended, canfd, dir, iface, data, udp };
   }
 
-  rxFrame(codecMask, { canId, extended = true, canfd = false, iface = 0, data, timestampUs = 0n }) {
+  rxFrame({ canId, extended = true, canfd = false, iface = 0, data, timestampUs = 0n }) {
     const payload = data instanceof Uint8Array ? data : new Uint8Array(data || []);
     this._memU8().set(payload, this.ioPtr);
     const ts = typeof timestampUs === 'bigint' ? timestampUs : BigInt(Math.max(0, Math.floor(timestampUs)));
     const rc = this.e.twai_rx_frame(
-      codecMask >>> 0,
       canId >>> 0,
       extended ? 1 : 0,
       canfd ? 1 : 0,
@@ -433,14 +421,13 @@ export class DroneCanWasm {
       transfers.push({
         timestampUs: tTs,
         dtid,
-        codec: u8[p + 12],
-        transferKind: u8[p + 13],
-        source: u8[p + 14],
-        destination: u8[p + 15],
-        transferId: u8[p + 16],
-        priority: u8[p + 17],
-        canfd: u8[p + 18] !== 0,
-        mixedFormats: u8[p + 19] !== 0,
+        transferKind: u8[p + 12],
+        source: u8[p + 13],
+        destination: u8[p + 14],
+        transferId: u8[p + 15],
+        priority: u8[p + 16],
+        canfd: u8[p + 17] !== 0,
+        mixedFormats: u8[p + 18] !== 0,
         payload: u8.slice(p + 20, p + 20 + plen),
       });
       this.e.twai_rx_transfer_pop();
@@ -685,14 +672,14 @@ export class DroneCanWasm {
     return out;
   }
 
-  encodePayload(codec, typeOrName, partName, jsObj, tao = true) {
+  encodePayload(typeOrName, partName, jsObj, tao = true) {
     const typeDef = this.resolveType(typeOrName);
     if (!typeDef) return { ok: false, error: `Unknown type ${typeOrName}`, errorCode: -1 };
     const { partNum } = this._partInfo(typeDef, partName);
     const flat = [];
     this._flattenObject(typeDef, partName, jsObj, flat);
     this._writeValues(flat);
-    const n = this.e.twai_encode(codec, typeDef.index, partNum, flat.length, this.auxPtr, this.auxSize, tao ? 1 : 0);
+    const n = this.e.twai_encode(typeDef.index, partNum, flat.length, this.auxPtr, this.auxSize, tao ? 1 : 0);
     const dv = this._memDV();
     const bits = dv.getUint32(this.outMetaPtr + 4, true);
     if (n < 0) {
@@ -706,14 +693,14 @@ export class DroneCanWasm {
     };
   }
 
-  decodePayload(codec, typeOrName, partName, payloadBytes, tao = true) {
+  decodePayload(typeOrName, partName, payloadBytes, tao = true) {
     const typeDef = this.resolveType(typeOrName);
     if (!typeDef) return { ok: false, error: `Unknown type ${typeOrName}`, errorCode: -1 };
     const bytes = payloadBytes instanceof Uint8Array ? payloadBytes : new Uint8Array(payloadBytes || []);
     if (bytes.length > this.ioSize) return { ok: false, error: 'DC_ERR_BUFFER', errorCode: -6 };
     const { partNum, partKey } = this._partInfo(typeDef, partName);
     this._memU8().set(bytes, this.ioPtr);
-    const n = this.e.twai_decode(codec, typeDef.index, partNum, this.ioPtr, bytes.length, tao ? 1 : 0);
+    const n = this.e.twai_decode(typeDef.index, partNum, this.ioPtr, bytes.length, tao ? 1 : 0);
     const dv = this._memDV();
     const valCount = dv.getUint32(this.outMetaPtr, true);
     const bits = dv.getUint32(this.outMetaPtr + 4, true);
@@ -733,7 +720,7 @@ export class DroneCanWasm {
     };
   }
 
-  decodeTransfer(codec, transfer) {
+  decodeTransfer(transfer) {
     const typeDef = this.lookupByTransfer(transfer.transferKind, transfer.dtid);
     if (!typeDef) {
       return {
@@ -744,15 +731,14 @@ export class DroneCanWasm {
     }
     const partName = transfer.transferKind === TRANSFER_RESPONSE ? 'response'
       : (transfer.transferKind === TRANSFER_REQUEST ? 'request' : 'message');
-    return this.decodePayload(codec, typeDef, partName, transfer.payload, !transfer.canfd);
+    return this.decodePayload(typeDef, partName, transfer.payload, !transfer.canfd);
   }
 
-  segmentTransfer(codec, {
+  segmentTransfer({
     type,
     transferKind = TRANSFER_MESSAGE,
     dtid,
     crcSeed,
-    signature,
     srcNodeId = 127,
     dstNodeId = 0,
     priority = 16,
@@ -764,22 +750,16 @@ export class DroneCanWasm {
     const typeDef = type ? this.resolveType(type) : this.lookupByTransfer(transferKind, dtid);
     const effDtid = dtid ?? typeDef?.dtid;
     const effSeed = crcSeed ?? typeDef?.crcSeed ?? 0xFFFF;
-    const effSig = BigInt(signature ?? typeDef?.signature ?? 0n);
     const bytes = payload instanceof Uint8Array ? payload : new Uint8Array(payload || []);
     if (bytes.length > this.ioSize) throw new Error('Payload exceeds scratch buffer');
     this._memU8().set(bytes, this.ioPtr);
 
-    const sigLo = Number(effSig & 0xFFFFFFFFn);
-    const sigHi = Number((effSig >> 32n) & 0xFFFFFFFFn);
     const ts = typeof nowUs === 'bigint' ? nowUs : BigInt(Math.max(0, Math.floor(nowUs)));
 
     const rc = this.e.twai_tx_transfer(
-      codec,
       transferKind,
       effDtid,
       effSeed,
-      sigLo,
-      sigHi,
       srcNodeId & 0x7F,
       dstNodeId & 0x7F,
       priority & 0x1F,

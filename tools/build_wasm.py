@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile the standalone zero-import dual-codec WASM module (sfwa-dronecan + libcanard)."""
+"""Compile the standalone zero-import sfwa-dronecan WASM module."""
 from __future__ import annotations
 
 import argparse
@@ -45,14 +45,12 @@ def build_wasm(out_dir: Path, extra_dsdl: list[Path] | None = None) -> Path:
     out_wasm = out_dir / "twai_bridge.wasm"
     sources = [
         ROOT / "wasm" / "libc_mini.c",
-        ROOT / "wasm" / "canard_codec.c",
         ROOT / "wasm" / "twai_wasm.c",
         ROOT / "third_party" / "sfwa-dronecan" / "core" / "dc_bits.c",
         ROOT / "third_party" / "sfwa-dronecan" / "core" / "dc_float16.c",
         ROOT / "third_party" / "sfwa-dronecan" / "core" / "dc_schema.c",
         ROOT / "third_party" / "sfwa-dronecan" / "core" / "dc_interp.c",
         ROOT / "third_party" / "sfwa-dronecan" / "core" / "dc_node.c",
-        ROOT / "third_party" / "libcanard" / "canard.c",
     ]
     cmd = [
         str(clang),
@@ -64,8 +62,6 @@ def build_wasm(out_dir: Path, extra_dsdl: list[Path] | None = None) -> Path:
         "-Wno-unused-function",
         "-nostdlib",
         "-fno-builtin",
-        "-DCANARD_ENABLE_CANFD=1",
-        "-DCANARD_ENABLE_TAO_OPTION=1",
         "-DDC_FRAME_CLASSIC=1",
         "-DDC_FRAME_FD=1",
         "-DDC_FEATURE_INTERPRETER=1",
@@ -75,7 +71,6 @@ def build_wasm(out_dir: Path, extra_dsdl: list[Path] | None = None) -> Path:
         f"-I{out_dir}",
         f"-I{ROOT / 'wasm'}",
         f"-I{ROOT / 'third_party' / 'sfwa-dronecan' / 'core'}",
-        f"-I{ROOT / 'third_party' / 'libcanard'}",
         "-Wl,--no-entry",
         "-Wl,--export-dynamic",
         "-Wl,--gc-sections",

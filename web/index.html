@@ -33,11 +33,6 @@
         <button class="btn btn-sm" id="btn-disconnect" disabled>Disconnect</button>
       </div>
 
-      <div class="seg" role="group" aria-label="Codec engine">
-        <button id="codec-sfwa" class="active" title="Use sfwa-dronecan C11 codec &amp; transport in WASM">sfwa-dronecan</button>
-        <button id="codec-canard" title="Use upstream libcanard codec &amp; transport in WASM">libcanard</button>
-      </div>
-
       <div class="conn-group">
         <span class="muted" style="font-size:11.5px">GUI Node</span>
         <input type="number" id="gui-node-id" class="mono" min="0" max="127" value="127" style="width:60px" title="Local GUI DroneCAN node ID (0 = passive anonymous)">
@@ -100,8 +95,6 @@
         <input type="text" id="flt-type" class="mono" placeholder="NodeStatus, 341…" style="width:165px">
       </label>
       <label><input type="checkbox" id="chk-autoscroll" checked> Auto-scroll</label>
-      <label><input type="checkbox" id="chk-compare" checked> Dual-codec diff</label>
-      <button class="btn btn-sm" id="btn-inject-edge" title="Inject a classic CAN edge-case frame demonstrating sfwa-dronecan vs libcanard codec divergence">Test Codec Diff</button>
     </div>
 
     <div class="grid-split">
@@ -118,7 +111,6 @@
           <div class="seg">
             <button id="disp-decoded" class="active">Decoded</button>
             <button id="disp-encoded">Encoded</button>
-            <button id="disp-diff">Compare Codecs</button>
           </div>
         </div>
         <div id="dissector-meta" class="muted" style="font-size:12px">Select any CAN frame or DroneCAN transfer to inspect its encoded wire bytes and decoded DSDL fields.</div>
@@ -594,7 +586,7 @@
   </section>
 
   <footer class="foot">
-    <span>SFWA TWAI-Bridge · Dual-codec WASM (<code>sfwa-dronecan</code> + <code>libcanard</code>) · DroneCAN Chapter 4.2 UDP over Bridge WebSocket</span>
+    <span>SFWA TWAI-Bridge · <code>sfwa-dronecan</code> WASM · DroneCAN Chapter 4.2 UDP over Bridge WebSocket</span>
     <span id="foot-stats" class="mono">0 types</span>
   </footer>
 </div>

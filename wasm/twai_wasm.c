@@ -1,24 +1,18 @@
 /* Standalone zero-import WebAssembly core for SFWA TWAI-Bridge Web GUI.
  *
- * Compiles BOTH unmodified sfwa-dronecan C11 core AND unmodified upstream
- * libcanard into one wasm32 module so the browser sniffer, dissector, injector,
- * and firmware updater can run or compare either stack natively at wire speed.
+ * Compiles unmodified sfwa-dronecan C11 core + DCSB v4 standard DSDL schema
+ * into one freestanding wasm32 module with DroneCAN Chapter 4.2 UDP framing.
  */
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
-#include "canard.h"
-#include "canard_codec.h"
 #include "dc_internal.h"
 #include "dronecan_core.h"
 #include "schema_blob.h"
 
 #define WASM_EXPORT __attribute__((visibility("default")))
-
-#define TWAI_CODEC_SFWA 0U
-#define TWAI_CODEC_LIBCANARD 1U
 
 #define TWAI_UDP_MAGIC 0x2934U
 #define TWAI_BRIDGE_TS_MAGIC 0x2935U
@@ -54,7 +48,6 @@ typedef struct {
     uint64_t timestamp_us;
     uint16_t data_type_id;
     uint16_t payload_len;
-    uint8_t codec;          /* 0 = sfwa, 1 = libcanard */
     uint8_t transfer_kind;  /* DC_TRANSFER_RESPONSE=0, REQUEST=1, MESSAGE=2 */
     uint8_t source;
     uint8_t destination;
@@ -62,25 +55,22 @@ typedef struct {
     uint8_t priority;
     uint8_t canfd;
     uint8_t mixed_formats;
+    uint8_t reserved;
     uint8_t payload[TWAI_MAX_PAYLOAD];
 } twai_transfer_out_t;
 
 _Static_assert(offsetof(twai_transfer_out_t, data_type_id) == 8U, "dtid offset");
-_Static_assert(offsetof(twai_transfer_out_t, codec) == 12U, "codec offset");
+_Static_assert(offsetof(twai_transfer_out_t, transfer_kind) == 12U, "transfer_kind offset");
 _Static_assert(offsetof(twai_transfer_out_t, payload) == 20U, "payload offset");
 
 typedef struct {
-    uint32_t sfwa_rx_frames;
-    uint32_t sfwa_rx_transfers;
-    uint32_t sfwa_rx_errors;
-    uint32_t sfwa_tx_frames;
-    uint32_t canard_rx_frames;
-    uint32_t canard_rx_transfers;
-    uint32_t canard_rx_errors;
-    uint32_t canard_tx_frames;
+    uint32_t rx_frames;
+    uint32_t rx_transfers;
+    uint32_t rx_errors;
+    uint32_t tx_frames;
 } twai_stats_t;
 
-/* ---- Static state & arenas (zero heap) ---------------------------------------------------- */
+/* ---- Static state & arena (zero heap) ----------------------------------------------------- */
 
 static dc_schema_t g_schema;
 static uint8_t g_custom_schema[TWAI_CUSTOM_SCHEMA_CAP];
@@ -109,15 +99,9 @@ static uint8_t g_local_node_id = 127U;
 #define SFWA_TID_SLOTS 32U
 #define SFWA_PENDING_REQS 16U
 
-static dc_node_t g_sfwa_node;
-static _Alignas(8) uint8_t g_sfwa_arena[DC_NODE_ARENA_SIZE_DYNAMIC(
+static dc_node_t g_node;
+static _Alignas(8) uint8_t g_node_arena[DC_NODE_ARENA_SIZE_DYNAMIC(
     0U, 0U, 0U, SFWA_TX_CAP, SFWA_DYN_BLOCKS, SFWA_DYN_BUF_SIZE, SFWA_TID_SLOTS, SFWA_PENDING_REQS)];
-
-/* Upstream libcanard transport instance. */
-#define CANARD_ARENA_SIZE (64U * 1024U)
-static CanardInstance g_canard;
-static _Alignas(8) uint8_t g_canard_arena[CANARD_ARENA_SIZE];
-static uint8_t g_canard_rx_dest = 0U;
 
 /* ---- Ring helpers ------------------------------------------------------------------------- */
 
@@ -152,7 +136,6 @@ static int32_t pack_udp_internal(uint32_t can_id, bool extended, bool canfd,
     const uint16_t flags = canfd ? TWAI_UDP_FLAG_CANFD : 0U;
     const uint32_t msg_id = (can_id & 0x1FFFFFFFU) | (extended ? (1U << 31) : 0U);
 
-    /* Body begins at offset 4: flags(u16 LE) + message_id(u32 LE) + data[] */
     out[4] = (uint8_t)(flags & 0xFFU);
     out[5] = (uint8_t)((flags >> 8) & 0xFFU);
     out[6] = (uint8_t)(msg_id & 0xFFU);
@@ -183,7 +166,6 @@ static bool sfwa_accept_cb(dc_node_t* node, uint8_t transfer, uint16_t data_type
     if (idx >= 0) {
         *crc_seed = dc_type_crc_seed(&g_schema, (uint16_t)idx);
     } else {
-        /* Still accept single-frame unknown transfers; multi-frame CRC won't match unknown sig. */
         *crc_seed = 0xFFFFU;
     }
     return true;
@@ -201,7 +183,6 @@ static void sfwa_transfer_cb(dc_node_t* node, const dc_transfer_t* transfer, voi
     out.timestamp_us = transfer->timestamp_us;
     out.data_type_id = transfer->data_type_id;
     out.payload_len = (transfer->length <= TWAI_MAX_PAYLOAD) ? transfer->length : (uint16_t)TWAI_MAX_PAYLOAD;
-    out.codec = TWAI_CODEC_SFWA;
     out.transfer_kind = transfer->transfer;
     out.source = transfer->source;
     out.destination = transfer->destination;
@@ -212,68 +193,13 @@ static void sfwa_transfer_cb(dc_node_t* node, const dc_transfer_t* transfer, voi
     if (out.payload_len > 0U && transfer->payload != NULL) {
         memcpy(out.payload, transfer->payload, out.payload_len);
     }
-    g_stats.sfwa_rx_transfers++;
-    push_rx_transfer(&out);
-}
-
-/* ---- libcanard transport callbacks -------------------------------------------------------- */
-
-static bool canard_should_accept_cb(const CanardInstance* ins, uint64_t* out_data_type_signature,
-                                    uint16_t data_type_id, CanardTransferType transfer_type,
-                                    uint8_t source_node_id)
-{
-    (void)ins;
-    (void)source_node_id;
-    const dc_kind_t kind = (transfer_type == CanardTransferTypeBroadcast) ? DC_KIND_MESSAGE : DC_KIND_SERVICE;
-    const int32_t idx = dc_type_find(&g_schema, kind, data_type_id);
-    if (idx >= 0) {
-        *out_data_type_signature = dc_type_signature(&g_schema, (uint16_t)idx);
-    } else {
-        *out_data_type_signature = 0ULL;
-    }
-    return true;
-}
-
-static void canard_on_rx_cb(CanardInstance* ins, CanardRxTransfer* transfer)
-{
-    (void)ins;
-    if (transfer == NULL) {
-        return;
-    }
-    twai_transfer_out_t out;
-    memset(&out, 0, sizeof(out));
-    out.timestamp_us = transfer->timestamp_usec;
-    out.data_type_id = transfer->data_type_id;
-    out.payload_len = (transfer->payload_len <= TWAI_MAX_PAYLOAD) ? transfer->payload_len : (uint16_t)TWAI_MAX_PAYLOAD;
-    out.codec = TWAI_CODEC_LIBCANARD;
-    if (transfer->transfer_type == CanardTransferTypeBroadcast) {
-        out.transfer_kind = DC_TRANSFER_MESSAGE;
-        out.destination = 0U;
-    } else if (transfer->transfer_type == CanardTransferTypeRequest) {
-        out.transfer_kind = DC_TRANSFER_REQUEST;
-        out.destination = g_canard_rx_dest;
-    } else {
-        out.transfer_kind = DC_TRANSFER_RESPONSE;
-        out.destination = g_canard_rx_dest;
-    }
-    out.source = transfer->source_node_id;
-    out.transfer_id = transfer->transfer_id;
-    out.priority = transfer->priority;
-    out.canfd = transfer->tao ? 0U : 1U;
-    out.mixed_formats = 0U;
-
-    for (uint16_t i = 0U; i < out.payload_len; i++) {
-        uint8_t b = 0U;
-        (void)canardDecodeScalar(transfer, (uint32_t)i * 8U, 8U, false, &b);
-        out.payload[i] = b;
-    }
-    g_stats.canard_rx_transfers++;
+    g_stats.rx_transfers++;
     push_rx_transfer(&out);
 }
 
 /* ---- Exported initialization & memory-buffer accessors ------------------------------------ */
 
-static void init_transports(void)
+static void init_transport(void)
 {
     dc_node_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -291,11 +217,7 @@ static void init_transports(void)
     cfg.dynamic_blocks = SFWA_DYN_BLOCKS;
     cfg.dynamic_buffer_size = SFWA_DYN_BUF_SIZE;
     cfg.promiscuous = true;
-    (void)dc_node_init(&g_sfwa_node, &cfg, g_sfwa_arena, sizeof(g_sfwa_arena));
-
-    canardInit(&g_canard, g_canard_arena, sizeof(g_canard_arena),
-               canard_on_rx_cb, canard_should_accept_cb, NULL);
-    canardSetLocalNodeID(&g_canard, g_local_node_id);
+    (void)dc_node_init(&g_node, &cfg, g_node_arena, sizeof(g_node_arena));
 
     g_rx_head = 0U;
     g_rx_tail = 0U;
@@ -314,26 +236,24 @@ WASM_EXPORT int32_t twai_init(void)
     g_schema.size = (uint32_t)sizeof(twai_default_schema_blob);
     g_schema.fields = NULL;
     g_schema.tag_size = 0U;
-    init_transports();
+    init_transport();
     return DC_OK;
 }
 
 WASM_EXPORT void twai_reset_transport(void)
 {
-    init_transports();
+    init_transport();
 }
 
 WASM_EXPORT void twai_set_node_id(uint32_t node_id)
 {
     g_local_node_id = (uint8_t)(node_id & 0x7FU);
-    dc_node_set_id(&g_sfwa_node, g_local_node_id);
-    g_canard.node_id = g_local_node_id;
+    dc_node_set_id(&g_node, g_local_node_id);
 }
 
 WASM_EXPORT void twai_tick(uint64_t now_us)
 {
-    dc_node_tick(&g_sfwa_node, now_us);
-    canardCleanupStaleTransfers(&g_canard, now_us);
+    dc_node_tick(&g_node, now_us);
 }
 
 WASM_EXPORT uint32_t twai_io_buf_ptr(void) { return (uint32_t)(uintptr_t)g_io_buf; }
@@ -454,11 +374,11 @@ WASM_EXPORT int32_t twai_udp_unpack(uint32_t pkt_ptr, uint32_t pkt_len)
     return (int32_t)data_len;
 }
 
-/* ---- Dual-engine RX frame ingestion ------------------------------------------------------- */
+/* ---- RX frame ingestion ------------------------------------------------------------------- */
 
-WASM_EXPORT int32_t twai_rx_frame(uint32_t codec_mask, uint32_t can_id, uint32_t extended,
-                                  uint32_t canfd, uint32_t iface, uint32_t data_ptr,
-                                  uint32_t data_len, uint64_t ts_us)
+WASM_EXPORT int32_t twai_rx_frame(uint32_t can_id, uint32_t extended, uint32_t canfd,
+                                  uint32_t iface, uint32_t data_ptr, uint32_t data_len,
+                                  uint64_t ts_us)
 {
     const uint8_t* data = (const uint8_t*)(uintptr_t)data_ptr;
     const uint32_t max_len = (canfd != 0U) ? 64U : 8U;
@@ -466,58 +386,21 @@ WASM_EXPORT int32_t twai_rx_frame(uint32_t codec_mask, uint32_t can_id, uint32_t
         return DC_RX_BAD_FRAME;
     }
 
-    int32_t primary_rc = 0;
-
-    if ((codec_mask & (1U << TWAI_CODEC_SFWA)) != 0U) {
-        dc_frame_t f;
-        memset(&f, 0, sizeof(f));
-        f.id = can_id & 0x1FFFFFFFU;
-        f.len = (uint8_t)data_len;
-        f.iface = (uint8_t)iface;
-        f.flags = (canfd != 0U) ? DC_FRAME_FLAG_FD : 0U;
-        if (data_len > 0U && data != NULL) {
-            memcpy(f.data, data, data_len);
-        }
-        g_stats.sfwa_rx_frames++;
-        int rc = (extended != 0U) ? dc_rx_frame(&g_sfwa_node, &f, ts_us) : DC_RX_BAD_FRAME;
-        if (rc < 0 && rc != DC_RX_NOT_WANTED && rc != DC_RX_OTHER_IFACE) {
-            g_stats.sfwa_rx_errors++;
-        }
-        primary_rc = rc;
+    dc_frame_t f;
+    memset(&f, 0, sizeof(f));
+    f.id = can_id & 0x1FFFFFFFU;
+    f.len = (uint8_t)data_len;
+    f.iface = (uint8_t)iface;
+    f.flags = (canfd != 0U) ? DC_FRAME_FLAG_FD : 0U;
+    if (data_len > 0U && data != NULL) {
+        memcpy(f.data, data, data_len);
     }
-
-    if ((codec_mask & (1U << TWAI_CODEC_LIBCANARD)) != 0U) {
-        CanardCANFrame cf;
-        memset(&cf, 0, sizeof(cf));
-        cf.id = (can_id & 0x1FFFFFFFU) | ((extended != 0U) ? CANARD_CAN_FRAME_EFF : 0U);
-        cf.data_len = (uint8_t)data_len;
-        cf.canfd = (canfd != 0U);
-        if (data_len > 0U && data != NULL) {
-            memcpy(cf.data, data, data_len);
-        }
-        g_stats.canard_rx_frames++;
-
-        /* Promiscuous service reception using unmodified libcanard: temporarily mirror
-         * destination_node_id into g_canard.node_id so canardHandleRxFrame reassembles
-         * inter-node service traffic with distinct per-(dtid,type,src,dst) sessions. */
-        const uint8_t saved_id = g_canard.node_id;
-        const bool is_service = ((can_id & (1U << 7)) != 0U);
-        g_canard_rx_dest = is_service ? (uint8_t)((can_id >> 8) & 0x7FU) : 0U;
-        if (is_service && g_canard_rx_dest != 0U) {
-            g_canard.node_id = g_canard_rx_dest;
-        }
-        int16_t crc = canardHandleRxFrame(&g_canard, &cf, ts_us);
-        g_canard.node_id = saved_id;
-
-        if (crc < 0 && crc != -CANARD_ERROR_RX_NOT_WANTED) {
-            g_stats.canard_rx_errors++;
-        }
-        if ((codec_mask & (1U << TWAI_CODEC_SFWA)) == 0U) {
-            primary_rc = (int32_t)crc;
-        }
+    g_stats.rx_frames++;
+    int rc = (extended != 0U) ? dc_rx_frame(&g_node, &f, ts_us) : DC_RX_BAD_FRAME;
+    if (rc < 0 && rc != DC_RX_NOT_WANTED && rc != DC_RX_OTHER_IFACE) {
+        g_stats.rx_errors++;
     }
-
-    return primary_rc;
+    return rc;
 }
 
 WASM_EXPORT uint32_t twai_rx_transfer_count(void)
@@ -540,54 +423,38 @@ WASM_EXPORT void twai_rx_transfer_pop(void)
     }
 }
 
-/* ---- Dual-engine DSDL encode / decode ----------------------------------------------------- */
+/* ---- DSDL encode / decode (sfwa-dronecan interpreter) ------------------------------------- */
 
-WASM_EXPORT int32_t twai_encode(uint32_t codec, uint32_t type_idx, uint32_t part,
-                                uint32_t val_count, uint32_t out_ptr, uint32_t out_cap,
-                                uint32_t tao)
+WASM_EXPORT int32_t twai_encode(uint32_t type_idx, uint32_t part, uint32_t val_count,
+                                uint32_t out_ptr, uint32_t out_cap, uint32_t tao)
 {
     size_t bits = 0U;
-    int32_t rc = DC_ERR_ARGUMENT;
     const dc_part_t p = (part == 0U) ? DC_PART_REQUEST : DC_PART_RESPONSE;
     uint8_t* out = (uint8_t*)(uintptr_t)out_ptr;
-
-    if (codec == TWAI_CODEC_SFWA) {
-        rc = dc_encode_values_bits(&g_schema, (uint16_t)type_idx, p, g_values, (size_t)val_count,
-                                   out, (size_t)out_cap, tao != 0U, &bits);
-    } else if (codec == TWAI_CODEC_LIBCANARD) {
-        rc = canard_codec_encode_values_bits(&g_schema, (uint16_t)type_idx, p, g_values, (size_t)val_count,
-                                             out, (size_t)out_cap, tao != 0U, &bits);
-    }
+    int32_t rc = dc_encode_values_bits(&g_schema, (uint16_t)type_idx, p, g_values, (size_t)val_count,
+                                       out, (size_t)out_cap, tao != 0U, &bits);
     g_out_meta[0] = val_count;
     g_out_meta[1] = (uint32_t)bits;
     return rc;
 }
 
-WASM_EXPORT int32_t twai_decode(uint32_t codec, uint32_t type_idx, uint32_t part,
-                                uint32_t in_ptr, uint32_t in_len, uint32_t tao)
+WASM_EXPORT int32_t twai_decode(uint32_t type_idx, uint32_t part, uint32_t in_ptr,
+                                uint32_t in_len, uint32_t tao)
 {
     size_t out_count = 0U;
     size_t bits = 0U;
-    int32_t rc = DC_ERR_ARGUMENT;
     const dc_part_t p = (part == 0U) ? DC_PART_REQUEST : DC_PART_RESPONSE;
     const uint8_t* in = (const uint8_t*)(uintptr_t)in_ptr;
-
-    if (codec == TWAI_CODEC_SFWA) {
-        rc = dc_decode_values_bits(&g_schema, (uint16_t)type_idx, p, in, (size_t)in_len,
-                                   g_values, TWAI_MAX_VALUES, &out_count, tao != 0U, &bits);
-    } else if (codec == TWAI_CODEC_LIBCANARD) {
-        rc = canard_codec_decode_values_bits(&g_schema, (uint16_t)type_idx, p, in, (size_t)in_len,
-                                             g_values, TWAI_MAX_VALUES, &out_count, tao != 0U, &bits);
-    }
+    int32_t rc = dc_decode_values_bits(&g_schema, (uint16_t)type_idx, p, in, (size_t)in_len,
+                                       g_values, TWAI_MAX_VALUES, &out_count, tao != 0U, &bits);
     g_out_meta[0] = (uint32_t)out_count;
     g_out_meta[1] = (uint32_t)bits;
     return rc;
 }
 
-/* ---- Dual-engine TX transfer segmentation ------------------------------------------------- */
+/* ---- TX transfer segmentation ------------------------------------------------------------- */
 
-WASM_EXPORT int32_t twai_tx_transfer(uint32_t codec, uint32_t transfer_kind, uint32_t dtid,
-                                     uint32_t crc_seed, uint32_t sig_lo, uint32_t sig_hi,
+WASM_EXPORT int32_t twai_tx_transfer(uint32_t transfer_kind, uint32_t dtid, uint32_t crc_seed,
                                      uint32_t src_node_id, uint32_t dst_node_id,
                                      uint32_t priority, uint32_t transfer_id,
                                      uint32_t canfd, uint32_t payload_ptr, uint32_t payload_len,
@@ -595,119 +462,52 @@ WASM_EXPORT int32_t twai_tx_transfer(uint32_t codec, uint32_t transfer_kind, uin
 {
     const uint8_t* payload = (const uint8_t*)(uintptr_t)payload_ptr;
     const uint8_t saved_id = g_local_node_id;
-    const uint8_t src = (uint8_t)(src_node_id & 0x7FU);
-    int32_t queued = 0;
 
-    if (codec == TWAI_CODEC_SFWA) {
-        dc_node_set_id(&g_sfwa_node, src);
-        dc_tx_t tx;
-        memset(&tx, 0, sizeof(tx));
-        tx.transfer = (uint8_t)transfer_kind;
-        tx.data_type_id = (uint16_t)dtid;
-        tx.crc_seed = (uint16_t)crc_seed;
-        tx.destination = (uint8_t)(dst_node_id & 0x7FU);
-        tx.priority = (uint8_t)(priority & 0x1FU);
-        tx.transfer_id = (uint8_t)(transfer_id & 0x1FU);
-        tx.fd = (canfd != 0U);
-        tx.iface_mask = 0U;
-        tx.deadline_us = DC_DEADLINE_NEVER;
-        tx.payload = payload;
-        tx.length = (uint16_t)payload_len;
+    dc_node_set_id(&g_node, (uint8_t)(src_node_id & 0x7FU));
+    dc_tx_t tx;
+    memset(&tx, 0, sizeof(tx));
+    tx.transfer = (uint8_t)transfer_kind;
+    tx.data_type_id = (uint16_t)dtid;
+    tx.crc_seed = (uint16_t)crc_seed;
+    tx.destination = (uint8_t)(dst_node_id & 0x7FU);
+    tx.priority = (uint8_t)(priority & 0x1FU);
+    tx.transfer_id = (uint8_t)(transfer_id & 0x1FU);
+    tx.fd = (canfd != 0U);
+    tx.iface_mask = 0U;
+    tx.deadline_us = DC_DEADLINE_NEVER;
+    tx.payload = payload;
+    tx.length = (uint16_t)payload_len;
 
-        queued = dc_send(&g_sfwa_node, &tx, now_us);
-        dc_node_set_id(&g_sfwa_node, saved_id);
-        if (queued < 0) {
-            return queued;
-        }
-        const dc_frame_t* f = NULL;
-        while ((f = dc_tx_peek(&g_sfwa_node, DC_IFACE_ALL, 0U)) != NULL) {
-            twai_frame_info_t info;
-            memset(&info, 0, sizeof(info));
-            info.timestamp_us = now_us;
-            info.can_id = f->id;
-            info.extended = 1U;
-            info.canfd = ((f->flags & DC_FRAME_FLAG_FD) != 0U) ? 1U : 0U;
-            info.dir = 1U;
-            info.iface = 0U;
-            info.data_len = f->len;
-            if (f->len > 0U) {
-                memcpy(info.data, f->data, f->len);
-            }
-            int32_t ulen = pack_udp_internal(info.can_id, true, info.canfd != 0U,
-                                             info.data, info.data_len, info.udp, sizeof(info.udp));
-            if (ulen > 0) {
-                info.udp_len = (uint16_t)ulen;
-            }
-            push_tx_frame(&info);
-            g_stats.sfwa_tx_frames++;
-            dc_tx_pop(&g_sfwa_node, DC_IFACE_ALL);
-        }
+    int32_t queued = dc_send(&g_node, &tx, now_us);
+    dc_node_set_id(&g_node, saved_id);
+    if (queued < 0) {
         return queued;
     }
 
-    if (codec == TWAI_CODEC_LIBCANARD) {
-        const uint64_t sig = (uint64_t)sig_lo | ((uint64_t)sig_hi << 32);
-        uint8_t tid = (uint8_t)(transfer_id & 0x1FU);
-        g_canard.node_id = src;
-        int16_t r = 0;
-        if (transfer_kind == DC_TRANSFER_MESSAGE) {
-            CanardTxTransfer tx;
-            memset(&tx, 0, sizeof(tx));
-            tx.transfer_type = CanardTransferTypeBroadcast;
-            tx.data_type_signature = sig;
-            tx.data_type_id = (uint16_t)dtid;
-            tx.inout_transfer_id = &tid;
-            tx.priority = (uint8_t)(priority & 0x1FU);
-            tx.payload = payload;
-            tx.payload_len = (uint16_t)payload_len;
-            tx.canfd = (canfd != 0U);
-            tx.tao = (canfd == 0U);
-            r = canardBroadcastObj(&g_canard, &tx);
-        } else {
-            CanardTxTransfer tx;
-            memset(&tx, 0, sizeof(tx));
-            tx.transfer_type = (transfer_kind == DC_TRANSFER_REQUEST) ? CanardTransferTypeRequest : CanardTransferTypeResponse;
-            tx.data_type_signature = sig;
-            tx.data_type_id = (uint16_t)dtid;
-            tx.inout_transfer_id = &tid;
-            tx.priority = (uint8_t)(priority & 0x1FU);
-            tx.payload = payload;
-            tx.payload_len = (uint16_t)payload_len;
-            tx.canfd = (canfd != 0U);
-            tx.tao = (canfd == 0U);
-            r = canardRequestOrRespondObj(&g_canard, (uint8_t)(dst_node_id & 0x7FU), &tx);
+    const dc_frame_t* f = NULL;
+    while ((f = dc_tx_peek(&g_node, DC_IFACE_ALL, 0U)) != NULL) {
+        twai_frame_info_t info;
+        memset(&info, 0, sizeof(info));
+        info.timestamp_us = now_us;
+        info.can_id = f->id;
+        info.extended = 1U;
+        info.canfd = ((f->flags & DC_FRAME_FLAG_FD) != 0U) ? 1U : 0U;
+        info.dir = 1U;
+        info.iface = 0U;
+        info.data_len = f->len;
+        if (f->len > 0U) {
+            memcpy(info.data, f->data, f->len);
         }
-        g_canard.node_id = saved_id;
-        if (r < 0) {
-            return (int32_t)r;
+        int32_t ulen = pack_udp_internal(info.can_id, true, info.canfd != 0U,
+                                         info.data, info.data_len, info.udp, sizeof(info.udp));
+        if (ulen > 0) {
+            info.udp_len = (uint16_t)ulen;
         }
-        const CanardCANFrame* cf = NULL;
-        while ((cf = canardPeekTxQueue(&g_canard)) != NULL) {
-            twai_frame_info_t info;
-            memset(&info, 0, sizeof(info));
-            info.timestamp_us = now_us;
-            info.can_id = cf->id & 0x1FFFFFFFU;
-            info.extended = ((cf->id & CANARD_CAN_FRAME_EFF) != 0U) ? 1U : 0U;
-            info.canfd = cf->canfd ? 1U : 0U;
-            info.dir = 1U;
-            info.iface = 0U;
-            info.data_len = cf->data_len;
-            if (cf->data_len > 0U) {
-                memcpy(info.data, cf->data, cf->data_len);
-            }
-            int32_t ulen = pack_udp_internal(info.can_id, info.extended != 0U, info.canfd != 0U,
-                                             info.data, info.data_len, info.udp, sizeof(info.udp));
-            if (ulen > 0) {
-                info.udp_len = (uint16_t)ulen;
-            }
-            push_tx_frame(&info);
-            g_stats.canard_tx_frames++;
-            canardPopTxQueue(&g_canard);
-        }
-        return (int32_t)r;
+        push_tx_frame(&info);
+        g_stats.tx_frames++;
+        dc_tx_pop(&g_node, DC_IFACE_ALL);
     }
-
-    return DC_ERR_ARGUMENT;
+    return queued;
 }
 
 WASM_EXPORT uint32_t twai_tx_frame_count(void)

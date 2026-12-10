@@ -9,7 +9,6 @@
  */
 
 import {
-  CODEC_SFWA,
   TRANSFER_MESSAGE,
   TRANSFER_REQUEST,
   TRANSFER_RESPONSE,
@@ -58,10 +57,9 @@ export function buildParamUnion(type, rawVal) {
 }
 
 export class DroneCanProtocolManager {
-  constructor(wasm, { sendTransfer, getCodec, getLocalNodeId, onUpdate }) {
+  constructor(wasm, { sendTransfer, getLocalNodeId, onUpdate }) {
     this.wasm = wasm;
     this.sendTransfer = sendTransfer;
-    this.getCodec = getCodec || (() => CODEC_SFWA);
     this.getLocalNodeId = getLocalNodeId || (() => 127);
     this.onUpdate = onUpdate || (() => {});
 
@@ -118,8 +116,7 @@ export class DroneCanProtocolManager {
     if (!localId) {
       return Promise.reject(new Error('Cannot send service request while local node ID is 0 (anonymous)'));
     }
-    const codec = this.getCodec();
-    const enc = this.wasm.encodePayload(codec, typeDef, 'request', reqObj, !canfd);
+    const enc = this.wasm.encodePayload(typeDef, 'request', reqObj, !canfd);
     if (!enc.ok) {
       return Promise.reject(new Error(`Encode ${typeName} failed: ${enc.error}`));
     }
@@ -133,7 +130,6 @@ export class DroneCanProtocolManager {
       }, timeoutMs);
       this._pending.set(key, { resolve, timer, typeName });
       this.sendTransfer({
-        codec,
         type: typeDef,
         transferKind: TRANSFER_REQUEST,
         srcNodeId: localId,
@@ -149,12 +145,10 @@ export class DroneCanProtocolManager {
   sendServiceResponse(typeName, requestTransfer, respObj) {
     const typeDef = this.wasm.resolveType(typeName);
     if (!typeDef) return;
-    const codec = this.getCodec();
     const canfd = Boolean(requestTransfer.canfd);
-    const enc = this.wasm.encodePayload(codec, typeDef, 'response', respObj, !canfd);
+    const enc = this.wasm.encodePayload(typeDef, 'response', respObj, !canfd);
     if (!enc.ok) return;
     this.sendTransfer({
-      codec,
       type: typeDef,
       transferKind: TRANSFER_RESPONSE,
       srcNodeId: this.getLocalNodeId(),
@@ -621,11 +615,11 @@ export class DemoBusSimulator {
     const typeDef = this.wasm.resolveType(typeName);
     if (!typeDef) return;
     const partName = transferKind === TRANSFER_RESPONSE ? 'response' : (transferKind === TRANSFER_REQUEST ? 'request' : 'message');
-    const enc = this.wasm.encodePayload(CODEC_SFWA, typeDef, partName, obj, !canfd);
+    const enc = this.wasm.encodePayload(typeDef, partName, obj, !canfd);
     if (!enc.ok) return;
     const tid = transferId !== null ? transferId : this._nextTid(`${srcNodeId}:${transferKind}:${typeDef.dtid}:${dstNodeId}`);
     const nowUs = BigInt(Date.now()) * 1000n;
-    const frames = this.wasm.segmentTransfer(CODEC_SFWA, {
+    const frames = this.wasm.segmentTransfer({
       type: typeDef,
       transferKind,
       srcNodeId,
