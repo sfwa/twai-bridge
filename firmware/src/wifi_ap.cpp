@@ -91,18 +91,6 @@ bool WifiAp::start(const uint8_t ap_mac[6], const ApConfig& cfg,
   std::memcpy(ap_mac_, ap_mac, 6U);
   if (!mac_.open(ap_mac_)) return false;
 
-#if defined(MUCORE_ESP32C3)
-  // Bypass ESP32-C3 MAC hardware crypto filtering on interfaces 0/1 so
-  // Protected=1 frames addressed to our AP MAC enter RX DMA intact for
-  // software / HW-AES-128 CCMP decryption.
-  constexpr uint32_t kWifiBase = 0x60033000U;
-  mucore::mmio::write(kWifiBase + 0x800U, 0U);
-  mucore::mmio::write(kWifiBase + 0x804U, 0U);
-  mucore::mmio::write(kWifiBase + 0x810U, 0U);
-  mucore::mmio::write(kWifiBase + 0x814U, 0U);
-  mucore::mmio::clear_bits(kWifiBase + 0x840U, 0x00000019U);
-#endif
-
   running_ = true;
   mac_tx_submitted_ = mac_.tx_done_count() + mac_.tx_fail_count();
   last_mac_tx_fail_ = mac_.tx_fail_count();
