@@ -332,8 +332,11 @@ void WifiAp::send_probe_resp(const uint8_t dst_mac[6], uint64_t now_us) {
   const size_t len = build_beacon_or_probe_body(
       tx_mpdu_buf_, sizeof(tx_mpdu_buf_), kMgmtProbeResp, dst_mac, now_us,
       false);
+  // wait_for_ack = false: drive-by neighborhood scanners often hop channels
+  // before our 1 Mbps Probe Response finishes, which would otherwise stall TX
+  // slot 4 waiting for an ACK timeout during active client TCP transfers.
   if (len > 0U &&
-      mac_.transmit(tx_mpdu_buf_, len, mucore::hal::WifiTxRate::b_1m, true)) {
+      mac_.transmit(tx_mpdu_buf_, len, mucore::hal::WifiTxRate::b_1m, false)) {
     stats_.probe_resp_tx++;
   }
 }
@@ -388,7 +391,6 @@ bool WifiAp::transmit_data_to(const uint8_t addr1[6], const uint8_t src_mac[6],
                                     llc_scratch_, llc_len, tx_mpdu_buf_,
                                     sizeof(tx_mpdu_buf_), aes_fn_);
     if (mpdu_len == 0U) return false;
-    pn++;
   } else {
     if (24U + llc_len > sizeof(tx_mpdu_buf_)) return false;
     std::memcpy(tx_mpdu_buf_, hdr, 24U);
@@ -396,7 +398,11 @@ bool WifiAp::transmit_data_to(const uint8_t addr1[6], const uint8_t src_mac[6],
     mpdu_len = 24U + llc_len;
   }
 
-  return mac_.transmit(tx_mpdu_buf_, mpdu_len, rate, wait_for_ack);
+  const bool ok = mac_.transmit(tx_mpdu_buf_, mpdu_len, rate, wait_for_ack);
+  if (ok && encrypt) {
+    pn++;
+  }
+  return ok;
 }
 
 bool WifiAp::send_eapol_to_client(Client& c, const uint8_t* eapol,

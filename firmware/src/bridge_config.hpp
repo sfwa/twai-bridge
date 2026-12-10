@@ -41,6 +41,11 @@ struct BridgeStats {
   uint32_t dhcp_rx = 0;
   uint32_t dhcp_tx = 0;
   uint32_t dhcp_leases = 0;
+  uint32_t http_reqs = 0;
+  uint32_t http_bytes = 0;
+  uint32_t ws_clients = 0;
+  uint32_t ws_rx = 0;
+  uint32_t ws_tx = 0;
 };
 
 struct BridgeConfig {

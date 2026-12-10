@@ -20,11 +20,11 @@ err_t NetStack::netif_igmp_mac_filter(struct netif*, const ip4_addr_t*,
 err_t NetStack::netif_linkoutput_cb(struct netif* nif, struct pbuf* p) {
   auto* self = static_cast<NetStack*>(nif->state);
   if (self == nullptr || self->ap_ == nullptr || p == nullptr) return ERR_IF;
-  if (p->tot_len > sizeof(self->eth_scratch_)) return ERR_MEM;
+  if (p->tot_len > sizeof(self->tx_eth_scratch_)) return ERR_MEM;
 
-  const u16_t n = pbuf_copy_partial(p, self->eth_scratch_, p->tot_len, 0U);
+  const u16_t n = pbuf_copy_partial(p, self->tx_eth_scratch_, p->tot_len, 0U);
   if (n != p->tot_len) return ERR_BUF;
-  return self->ap_->send_eth(self->eth_scratch_, n) ? ERR_OK : ERR_WOULDBLOCK;
+  return self->ap_->send_eth(self->tx_eth_scratch_, n) ? ERR_OK : ERR_MEM;
 }
 
 err_t NetStack::netif_output_cb(struct netif* nif, struct pbuf* p,
@@ -174,11 +174,12 @@ void NetStack::poll(uint64_t now_us) {
 
   // Drain received Ethernet II frames from WifiAp into lwIP.
   for (int i = 0; i < static_cast<int>(WifiAp::kEthRxQueueDepth); i++) {
-    const size_t n = ap_->recv_eth(eth_scratch_, sizeof(eth_scratch_));
+    const size_t n =
+        ap_->recv_eth(rx_eth_scratch_, sizeof(rx_eth_scratch_));
     if (n == 0U) break;
     struct pbuf* p = pbuf_alloc(PBUF_RAW, static_cast<u16_t>(n), PBUF_POOL);
     if (p == nullptr) break;
-    if (pbuf_take(p, eth_scratch_, static_cast<u16_t>(n)) != ERR_OK ||
+    if (pbuf_take(p, rx_eth_scratch_, static_cast<u16_t>(n)) != ERR_OK ||
         netif_.input(p, &netif_) != ERR_OK) {
       pbuf_free(p);
     }

@@ -38,7 +38,7 @@ class WifiAp {
  public:
   static constexpr size_t kMaxClients = 4U;
   static constexpr size_t kMaxEthFrameBytes = 1522U;
-  static constexpr size_t kEthRxQueueDepth = 8U;
+  static constexpr size_t kEthRxQueueDepth = 16U;
 
   explicit WifiAp(mucore::hal::WifiMac& mac,
                   mucore::wifi::crypto::Aes128BlockFn aes_fn = nullptr);

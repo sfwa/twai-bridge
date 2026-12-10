@@ -55,7 +55,7 @@ BridgeStats g_stats{};
 uint8_t g_chip_mac[6]{};
 bool g_wifi_reconfig_pending = false;
 uint64_t g_wifi_reconfig_at_us = 0ULL;
-char g_status_buf[1536]{};
+char g_status_buf[1792]{};
 
 size_t format_current_status(char* out, size_t cap, void*) {
   const auto& ws = g_wifi_ap.stats();
@@ -76,6 +76,11 @@ size_t format_current_status(char* out, size_t cap, void*) {
   g_stats.dhcp_rx = g_net.dhcp_rx_count();
   g_stats.dhcp_tx = g_net.dhcp_tx_count();
   g_stats.dhcp_leases = static_cast<uint32_t>(g_net.dhcp_lease_count());
+  g_stats.http_reqs = g_net.http_req_count();
+  g_stats.http_bytes = g_net.http_asset_bytes_tx();
+  g_stats.ws_clients = static_cast<uint32_t>(g_net.ws_client_count());
+  g_stats.ws_rx = g_net.ws_rx_count();
+  g_stats.ws_tx = g_net.ws_tx_count();
   return format_status_json(g_cfg, g_dc_node.active_node_id(),
                             g_dc_node.active_bitrate(),
                             g_dc_node.allocations(),

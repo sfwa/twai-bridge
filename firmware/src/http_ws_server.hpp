@@ -17,7 +17,7 @@ namespace twai_bridge {
 
 class HttpWsServer {
  public:
-  static constexpr size_t kMaxConns = 4U;
+  static constexpr size_t kMaxConns = 6U;
 
   using FormatStatusFn = size_t (*)(char* out, size_t cap, void* ctx);
   using ApplyConfigFn = bool (*)(const char* json, size_t len, void* ctx);
@@ -39,6 +39,10 @@ class HttpWsServer {
                            int exclude_slot = -1);
 
   size_t ws_client_count() const;
+  uint32_t http_req_count() const { return http_req_count_; }
+  uint32_t http_asset_bytes_tx() const { return http_asset_bytes_tx_; }
+  uint32_t ws_rx_count() const { return ws_rx_count_; }
+  uint32_t ws_tx_count() const { return ws_tx_count_; }
 
  private:
   enum class SlotMode : uint8_t {
@@ -54,7 +58,7 @@ class HttpWsServer {
     int index = -1;
     struct tcp_pcb* pcb = nullptr;
     SlotMode mode = SlotMode::unused;
-    uint8_t rx_buf[1536]{};
+    uint8_t rx_buf[2048]{};
     size_t rx_len = 0U;
     size_t asset_offset = 0U;
     uint8_t idle_ticks = 0U;
@@ -80,8 +84,12 @@ class HttpWsServer {
   struct tcp_pcb* listen_pcb_ = nullptr;
   Callbacks cb_{};
   ConnSlot slots_[kMaxConns]{};
-  char json_scratch_[1536]{};
-  uint8_t ws_tx_scratch_[1600]{};
+  uint32_t http_req_count_ = 0U;
+  uint32_t http_asset_bytes_tx_ = 0U;
+  uint32_t ws_rx_count_ = 0U;
+  uint32_t ws_tx_count_ = 0U;
+  char json_scratch_[1792]{};
+  uint8_t ws_tx_scratch_[1856]{};
 };
 
 }  // namespace twai_bridge

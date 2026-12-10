@@ -43,6 +43,10 @@ class NetStack {
   }
 
   size_t ws_client_count() const { return http_ws_.ws_client_count(); }
+  uint32_t http_req_count() const { return http_ws_.http_req_count(); }
+  uint32_t http_asset_bytes_tx() const { return http_ws_.http_asset_bytes_tx(); }
+  uint32_t ws_rx_count() const { return http_ws_.ws_rx_count(); }
+  uint32_t ws_tx_count() const { return http_ws_.ws_tx_count(); }
   uint32_t dhcp_rx_count() const { return dhcp_rx_count_; }
   uint32_t dhcp_tx_count() const { return dhcp_tx_count_; }
   size_t dhcp_lease_count() const {
@@ -72,7 +76,8 @@ class NetStack {
   uint32_t dhcp_tx_count_ = 0U;
   bool has_tx_dst_mac_override_ = false;
   uint8_t tx_dst_mac_override_[6]{};
-  uint8_t eth_scratch_[WifiAp::kMaxEthFrameBytes]{};
+  uint8_t rx_eth_scratch_[WifiAp::kMaxEthFrameBytes]{};
+  uint8_t tx_eth_scratch_[WifiAp::kMaxEthFrameBytes]{};
   uint8_t dhcp_reply_buf_[360]{};
 };
 

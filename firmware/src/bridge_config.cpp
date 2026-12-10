@@ -335,7 +335,7 @@ size_t format_status_json(const BridgeConfig& cfg, uint8_t active_node_id,
                           const BridgeStats& stats, char* out, size_t out_cap) {
   if (out == nullptr || out_cap < 256U) return 0U;
   size_t pos = 0U;
-  char tmp[512];
+  char tmp[640];
 
   std::snprintf(
       tmp, sizeof(tmp),
@@ -390,7 +390,9 @@ size_t format_status_json(const BridgeConfig& cfg, uint8_t active_node_id,
       "\"wifi_hs_ok\":%lu,\"wifi_hs_fail\":%lu,\"wifi_data_rx\":%lu,"
       "\"wifi_data_tx\":%lu,\"wifi_decrypt_fail\":%lu,\"wifi_replay_drop\":%lu,"
       "\"wifi_tx_done\":%lu,\"wifi_tx_fail\":%lu,\"wifi_rx_drops\":%lu,"
-      "\"dhcp_rx\":%lu,\"dhcp_tx\":%lu,\"dhcp_leases\":%lu}}",
+      "\"dhcp_rx\":%lu,\"dhcp_tx\":%lu,\"dhcp_leases\":%lu,"
+      "\"http_reqs\":%lu,\"http_bytes\":%lu,\"ws_clients\":%lu,"
+      "\"ws_rx\":%lu,\"ws_tx\":%lu}}",
       static_cast<unsigned long>(stats.rx_frames),
       static_cast<unsigned long>(stats.tx_frames),
       static_cast<unsigned long>(stats.bus_errors),
@@ -411,7 +413,12 @@ size_t format_status_json(const BridgeConfig& cfg, uint8_t active_node_id,
       static_cast<unsigned long>(stats.wifi_rx_drops),
       static_cast<unsigned long>(stats.dhcp_rx),
       static_cast<unsigned long>(stats.dhcp_tx),
-      static_cast<unsigned long>(stats.dhcp_leases));
+      static_cast<unsigned long>(stats.dhcp_leases),
+      static_cast<unsigned long>(stats.http_reqs),
+      static_cast<unsigned long>(stats.http_bytes),
+      static_cast<unsigned long>(stats.ws_clients),
+      static_cast<unsigned long>(stats.ws_rx),
+      static_cast<unsigned long>(stats.ws_tx));
   if (!append_fmt(out, out_cap, pos, tmp)) return 0U;
 
   return pos;

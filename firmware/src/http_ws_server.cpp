@@ -22,7 +22,7 @@ bool HttpWsServer::start(uint16_t port, const Callbacks& cb) {
     tcp_close(pcb);
     return false;
   }
-  struct tcp_pcb* lpcb = tcp_listen_with_backlog(pcb, 4U);
+  struct tcp_pcb* lpcb = tcp_listen_with_backlog(pcb, 6U);
   if (lpcb == nullptr) {
     tcp_close(pcb);
     return false;
@@ -56,23 +56,51 @@ size_t HttpWsServer::ws_client_count() const {
 
 void HttpWsServer::close_slot(ConnSlot& slot, bool abort_conn) {
   struct tcp_pcb* pcb = slot.pcb;
-  slot.pcb = nullptr;
-  slot.mode = SlotMode::unused;
-  slot.rx_len = 0U;
-  slot.asset_offset = 0U;
-  slot.idle_ticks = 0U;
-  if (pcb == nullptr) return;
+  if (pcb == nullptr) {
+    slot.mode = SlotMode::unused;
+    slot.rx_len = 0U;
+    slot.asset_offset = 0U;
+    slot.idle_ticks = 0U;
+    return;
+  }
 
+  if (abort_conn) {
+    slot.pcb = nullptr;
+    slot.mode = SlotMode::unused;
+    slot.rx_len = 0U;
+    slot.asset_offset = 0U;
+    slot.idle_ticks = 0U;
+    tcp_arg(pcb, nullptr);
+    tcp_recv(pcb, nullptr);
+    tcp_sent(pcb, nullptr);
+    tcp_poll(pcb, nullptr, 0U);
+    tcp_err(pcb, nullptr);
+    tcp_abort(pcb);
+    return;
+  }
+
+  // Graceful FIN close: if tcp_close() hits transient ERR_MEM, keep the slot
+  // in http_closing so on_poll() retries tcp_close() instead of sending RST.
   tcp_arg(pcb, nullptr);
   tcp_recv(pcb, nullptr);
   tcp_sent(pcb, nullptr);
   tcp_poll(pcb, nullptr, 0U);
   tcp_err(pcb, nullptr);
-  if (abort_conn) {
-    tcp_abort(pcb);
-  } else if (tcp_close(pcb) != ERR_OK) {
-    tcp_abort(pcb);
+  if (tcp_close(pcb) != ERR_OK) {
+    tcp_arg(pcb, &slot);
+    tcp_recv(pcb, on_recv);
+    tcp_sent(pcb, on_sent);
+    tcp_poll(pcb, on_poll, 1U);
+    tcp_err(pcb, on_err);
+    slot.mode = SlotMode::http_closing;
+    return;
   }
+
+  slot.pcb = nullptr;
+  slot.mode = SlotMode::unused;
+  slot.rx_len = 0U;
+  slot.asset_offset = 0U;
+  slot.idle_ticks = 0U;
 }
 
 err_t HttpWsServer::on_accept(void* arg, struct tcp_pcb* newpcb, err_t err) {
@@ -102,7 +130,7 @@ err_t HttpWsServer::on_accept(void* arg, struct tcp_pcb* newpcb, err_t err) {
   tcp_arg(newpcb, free_slot);
   tcp_recv(newpcb, on_recv);
   tcp_sent(newpcb, on_sent);
-  tcp_poll(newpcb, on_poll, 4U);  // ~2 s poll interval
+  tcp_poll(newpcb, on_poll, 1U);  // ~500 ms poll interval for fast recovery
   tcp_err(newpcb, on_err);
   return ERR_OK;
 }
@@ -119,14 +147,34 @@ void HttpWsServer::on_err(void* arg, err_t) {
 
 err_t HttpWsServer::on_poll(void* arg, struct tcp_pcb*) {
   auto* slot = static_cast<ConnSlot*>(arg);
-  if (slot == nullptr || slot->server == nullptr) return ERR_OK;
+  if (slot == nullptr || slot->server == nullptr || slot->pcb == nullptr) {
+    return ERR_OK;
+  }
   if (slot->mode == SlotMode::http_sending_asset) {
     slot->server->pump_asset_chunk(*slot);
+    slot->idle_ticks++;
+    if (slot->idle_ticks >= 30U) {
+      slot->server->close_slot(*slot, true);
+    }
+    return ERR_OK;
+  }
+  if (slot->mode == SlotMode::http_closing) {
+    if (slot->pcb->unacked == nullptr && slot->pcb->unsent == nullptr) {
+      slot->server->close_slot(*slot, false);
+      return ERR_OK;
+    }
+    if (slot->pcb->unsent != nullptr) {
+      (void)tcp_output(slot->pcb);
+    }
+    slot->idle_ticks++;
+    if (slot->idle_ticks >= 20U) {
+      slot->server->close_slot(*slot, true);
+    }
     return ERR_OK;
   }
   if (slot->mode != SlotMode::websocket) {
     slot->idle_ticks++;
-    if (slot->idle_ticks >= 5U) {
+    if (slot->idle_ticks >= 20U) {
       slot->server->close_slot(*slot, false);
     }
   }
@@ -136,10 +184,14 @@ err_t HttpWsServer::on_poll(void* arg, struct tcp_pcb*) {
 err_t HttpWsServer::on_sent(void* arg, struct tcp_pcb*, u16_t) {
   auto* slot = static_cast<ConnSlot*>(arg);
   if (slot == nullptr || slot->server == nullptr) return ERR_OK;
+  slot->idle_ticks = 0U;
   if (slot->mode == SlotMode::http_sending_asset) {
     slot->server->pump_asset_chunk(*slot);
   } else if (slot->mode == SlotMode::http_closing) {
-    slot->server->close_slot(*slot, false);
+    if (slot->pcb != nullptr && slot->pcb->unacked == nullptr &&
+        slot->pcb->unsent == nullptr) {
+      slot->server->close_slot(*slot, false);
+    }
   }
   return ERR_OK;
 }
@@ -151,8 +203,18 @@ err_t HttpWsServer::on_recv(void* arg, struct tcp_pcb* tpcb, struct pbuf* p,
     if (p != nullptr) pbuf_free(p);
     return ERR_OK;
   }
-  if (p == nullptr || err != ERR_OK) {
+  if (err != ERR_OK) {
     if (p != nullptr) pbuf_free(p);
+    slot->server->close_slot(*slot, true);
+    return ERR_OK;
+  }
+  if (p == nullptr) {
+    // Peer sent TCP FIN (half-close). If we are still streaming an HTTP
+    // response, allow the remaining asset/response bytes to drain cleanly.
+    if (slot->mode == SlotMode::http_sending_asset ||
+        slot->mode == SlotMode::http_closing) {
+      return ERR_OK;
+    }
     slot->server->close_slot(*slot, false);
     return ERR_OK;
   }
@@ -218,13 +280,17 @@ void HttpWsServer::send_http_response(ConnSlot& slot, const char* status_line,
 
 void HttpWsServer::pump_asset_chunk(ConnSlot& slot) {
   if (slot.pcb == nullptr) return;
+  const u16_t seg_cap = slot.pcb->mss > 0U ? slot.pcb->mss : 536U;
   while (slot.asset_offset < twai_web_index_html_gz_len) {
     const u16_t avail = tcp_sndbuf(slot.pcb);
     if (avail == 0U) break;
+    // Zero-copy tcp_write(..., 0U) allocates 2 pbufs (header RAM + data ROM)
+    // per segment; write at most one MSS per call so a large sndbuf never
+    // fails atomically with ERR_MEM against TCP_SND_QUEUELEN / MEMP_NUM_PBUF.
+    if (tcp_sndqueuelen(slot.pcb) + 2U > TCP_SND_QUEUELEN) break;
     const size_t rem = twai_web_index_html_gz_len - slot.asset_offset;
-    const u16_t chunk =
-        rem < avail ? static_cast<u16_t>(rem) : avail;
-    // Zero-copy write directly from flash-resident twai_web_index_html_gz[].
+    u16_t chunk = avail < seg_cap ? avail : seg_cap;
+    if (rem < chunk) chunk = static_cast<u16_t>(rem);
     const err_t err = tcp_write(slot.pcb,
                                 twai_web_index_html_gz + slot.asset_offset,
                                 chunk, 0U);
@@ -234,6 +300,7 @@ void HttpWsServer::pump_asset_chunk(ConnSlot& slot) {
       return;
     }
     slot.asset_offset += chunk;
+    http_asset_bytes_tx_ += chunk;
   }
   (void)tcp_output(slot.pcb);
   if (slot.asset_offset >= twai_web_index_html_gz_len) {
@@ -252,6 +319,7 @@ bool HttpWsServer::send_ws_frame(ConnSlot& slot, uint8_t opcode,
     return false;
   }
   (void)tcp_output(slot.pcb);
+  ws_tx_count_++;
   return true;
 }
 
@@ -260,14 +328,17 @@ void HttpWsServer::handle_http_rx(ConnSlot& slot) {
   const auto st = http_ws::parse_http_request(
       reinterpret_cast<const char*>(slot.rx_buf), slot.rx_len, req);
   if (st == http_ws::ParseStatus::incomplete) return;
+  http_req_count_++;
   if (st == http_ws::ParseStatus::invalid) {
     send_http_response(slot, "400 Bad Request", "text/plain", "Bad Request",
                        11U);
     return;
   }
 
-  // CORS preflight
-  if (req.method == http_ws::HttpMethod::options) {
+  // CORS preflight / favicon quick reply
+  if (req.method == http_ws::HttpMethod::options ||
+      (req.method == http_ws::HttpMethod::get &&
+       std::strcmp(req.path, "/favicon.ico") == 0)) {
     send_http_response(slot, "204 No Content", "text/plain", nullptr, 0U);
     return;
   }
@@ -426,6 +497,7 @@ void HttpWsServer::handle_ws_rx(ConnSlot& slot) {
 
     const uint8_t* payload = slot.rx_buf + fv.payload_offset;
     const size_t plen = fv.payload_len;
+    ws_rx_count_++;
 
     if (fv.opcode == 0x08U) {  // Close
       (void)send_ws_frame(slot, 0x08U, nullptr, 0U);

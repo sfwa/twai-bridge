@@ -65,7 +65,7 @@ ParseStatus parse_http_request(const char* buf, size_t len, HttpRequest& out) {
     }
   }
   if (hdr_end == 0U) {
-    return len >= 1536U ? ParseStatus::invalid : ParseStatus::incomplete;
+    return len >= 2048U ? ParseStatus::invalid : ParseStatus::incomplete;
   }
 
   out = HttpRequest{};

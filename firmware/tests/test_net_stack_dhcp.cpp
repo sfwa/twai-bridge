@@ -13,9 +13,11 @@
 #include <vector>
 
 #include "board_config.hpp"
+#include "bridge_config.hpp"
 #include "mucore/hal/wifi.hpp"
 #include "mucore/wifi/sta.hpp"
 #include "net_stack.hpp"
+#include "web_assets.h"
 #include "wifi_ap.hpp"
 
 namespace {
@@ -149,6 +151,99 @@ std::vector<uint8_t> build_eth_ipv4_udp(const uint8_t dst_mac[6],
   return f;
 }
 
+bool verify_ipv4_tcp_checksum(const uint8_t* eth, size_t n) {
+  if (n < 54U) return false;
+  const uint8_t* ip = eth + 14U;
+  const size_t ihl = static_cast<size_t>(ip[0] & 0x0FU) * 4U;
+  if (ihl < 20U || 14U + ihl > n) return false;
+  if (inet_checksum(ip, ihl) != 0U) return false;
+  const uint16_t ip_tot =
+      static_cast<uint16_t>((static_cast<uint16_t>(ip[2]) << 8) | ip[3]);
+  if (ip_tot < ihl + 20U || 14U + ip_tot > n) return false;
+  const size_t tcp_len = ip_tot - ihl;
+  std::vector<uint8_t> pseudo(12U + tcp_len, 0U);
+  std::memcpy(pseudo.data(), ip + 12U, 4U);
+  std::memcpy(pseudo.data() + 4U, ip + 16U, 4U);
+  pseudo[9] = 6U;
+  pseudo[10] = static_cast<uint8_t>((tcp_len >> 8) & 0xFFU);
+  pseudo[11] = static_cast<uint8_t>(tcp_len & 0xFFU);
+  std::memcpy(pseudo.data() + 12U, ip + ihl, tcp_len);
+  return inet_checksum(pseudo.data(), pseudo.size()) == 0U;
+}
+
+std::vector<uint8_t> build_eth_ipv4_tcp(const uint8_t dst_mac[6],
+                                        const uint8_t src_mac[6],
+                                        const uint8_t src_ip[4],
+                                        const uint8_t dst_ip[4],
+                                        uint16_t src_port, uint16_t dst_port,
+                                        uint32_t seq, uint32_t ack,
+                                        uint8_t flags, uint16_t win,
+                                        const uint8_t* payload,
+                                        size_t payload_len,
+                                        uint16_t mss_opt = 0U) {
+  const size_t opt_len = (mss_opt > 0U) ? 4U : 0U;
+  const size_t th_len = 20U + opt_len;
+  const size_t tcp_len = th_len + payload_len;
+  const size_t ip_len = 20U + tcp_len;
+  std::vector<uint8_t> f(14U + ip_len, 0U);
+
+  std::memcpy(f.data(), dst_mac, 6U);
+  std::memcpy(f.data() + 6U, src_mac, 6U);
+  f[12] = 0x08U;
+  f[13] = 0x00U;
+
+  uint8_t* ip = f.data() + 14U;
+  ip[0] = 0x45U;
+  ip[2] = static_cast<uint8_t>((ip_len >> 8) & 0xFFU);
+  ip[3] = static_cast<uint8_t>(ip_len & 0xFFU);
+  ip[8] = 64U;
+  ip[9] = 6U;  // TCP
+  std::memcpy(ip + 12U, src_ip, 4U);
+  std::memcpy(ip + 16U, dst_ip, 4U);
+  const uint16_t ip_csum = inet_checksum(ip, 20U);
+  ip[10] = static_cast<uint8_t>((ip_csum >> 8) & 0xFFU);
+  ip[11] = static_cast<uint8_t>(ip_csum & 0xFFU);
+
+  uint8_t* tcp = ip + 20U;
+  tcp[0] = static_cast<uint8_t>((src_port >> 8) & 0xFFU);
+  tcp[1] = static_cast<uint8_t>(src_port & 0xFFU);
+  tcp[2] = static_cast<uint8_t>((dst_port >> 8) & 0xFFU);
+  tcp[3] = static_cast<uint8_t>(dst_port & 0xFFU);
+  tcp[4] = static_cast<uint8_t>((seq >> 24) & 0xFFU);
+  tcp[5] = static_cast<uint8_t>((seq >> 16) & 0xFFU);
+  tcp[6] = static_cast<uint8_t>((seq >> 8) & 0xFFU);
+  tcp[7] = static_cast<uint8_t>(seq & 0xFFU);
+  tcp[8] = static_cast<uint8_t>((ack >> 24) & 0xFFU);
+  tcp[9] = static_cast<uint8_t>((ack >> 16) & 0xFFU);
+  tcp[10] = static_cast<uint8_t>((ack >> 8) & 0xFFU);
+  tcp[11] = static_cast<uint8_t>(ack & 0xFFU);
+  tcp[12] = static_cast<uint8_t>((th_len / 4U) << 4);
+  tcp[13] = flags;
+  tcp[14] = static_cast<uint8_t>((win >> 8) & 0xFFU);
+  tcp[15] = static_cast<uint8_t>(win & 0xFFU);
+  if (mss_opt > 0U) {
+    tcp[20] = 2U;  // MSS option kind
+    tcp[21] = 4U;  // length
+    tcp[22] = static_cast<uint8_t>((mss_opt >> 8) & 0xFFU);
+    tcp[23] = static_cast<uint8_t>(mss_opt & 0xFFU);
+  }
+  if (payload_len > 0U && payload != nullptr) {
+    std::memcpy(tcp + th_len, payload, payload_len);
+  }
+
+  std::vector<uint8_t> pseudo(12U + tcp_len, 0U);
+  std::memcpy(pseudo.data(), src_ip, 4U);
+  std::memcpy(pseudo.data() + 4U, dst_ip, 4U);
+  pseudo[9] = 6U;
+  pseudo[10] = static_cast<uint8_t>((tcp_len >> 8) & 0xFFU);
+  pseudo[11] = static_cast<uint8_t>(tcp_len & 0xFFU);
+  std::memcpy(pseudo.data() + 12U, tcp, tcp_len);
+  const uint16_t tcp_csum = inet_checksum(pseudo.data(), pseudo.size());
+  tcp[16] = static_cast<uint8_t>((tcp_csum >> 8) & 0xFFU);
+  tcp[17] = static_cast<uint8_t>(tcp_csum & 0xFFU);
+  return f;
+}
+
 std::vector<uint8_t> make_dhcp_payload(uint8_t msg_type, const uint8_t mac[6],
                                        uint16_t flags, uint32_t xid,
                                        const uint8_t* req_ip,
@@ -213,6 +308,13 @@ int main() {
 
   NetStack net;
   NetStack::Callbacks cb{};
+  cb.format_status = [](char* out, size_t cap, void*) -> size_t {
+    const char* s = "{\"type\":\"status\",\"ok\":true}";
+    const size_t n = std::strlen(s);
+    if (n + 1U > cap) return 0U;
+    std::memcpy(out, s, n + 1U);
+    return n;
+  };
   assert(net.init(ap, board::kApIp, board::kApNetmask, board::kDhcpPoolStart,
                   board::kDhcpPoolEnd, board::kDroneCanMcastBus,
                   board::kDroneCanUdpPort, board::kHttpPort, cb));
@@ -384,6 +486,264 @@ int main() {
   assert(std::memcmp(rx + 14U + 20U + 8U, "TWAI", 4U) == 0);
   std::printf("  PASS  ICMP Echo Request (ping 10.65.82.1) -> ICMP Echo Reply\n");
 
-  std::printf("All end-to-end lwIP DHCP/ARP/ICMP integration tests passed!\n");
+  auto wait_tcp = [&](uint8_t out[1600], uint16_t want_dst_port) -> size_t {
+    for (int i = 0; i < 40; i++) {
+      pump(1);
+      while (true) {
+        const size_t n = sta.recv_eth(out, 1600U);
+        if (n == 0U) break;
+        if (n < 54U || out[12] != 0x08U || out[13] != 0x00U || out[23] != 6U) {
+          continue;
+        }
+        const uint16_t dp =
+            static_cast<uint16_t>((static_cast<uint16_t>(out[36]) << 8) | out[37]);
+        if (dp == want_dst_port) return n;
+      }
+    }
+    return 0U;
+  };
+
+  // 6) Full 112 KiB HTTP GET / download over TCP (validates flash streaming,
+  //    exact gzip bytes, IPv4+TCP checksums on every segment, and graceful FIN)
+  //    tested at both MSS=1460 (browser Wi-Fi) and MSS=536 (RFC minimum + loss).
+  auto run_http_get_test = [&](uint16_t cport, uint16_t mss_opt,
+                               const char* label) {
+    uint32_t cseq = 0x10000001U + cport;
+    auto syn = build_eth_ipv4_tcp(ap_mac, sta_mac, offered_ip, board::kApIp,
+                                  cport, 80U, cseq, 0U, 0x02U /*SYN*/, 16384U,
+                                  nullptr, 0U, mss_opt);
+    assert(sta.send_eth(syn.data(), syn.size()));
+    const size_t sa_n = wait_tcp(rx, cport);
+    assert(sa_n >= 14U + 40U);
+    assert(verify_ipv4_tcp_checksum(rx, sa_n));
+    const uint8_t* sa_tcp = rx + 14U + 20U;
+    assert((sa_tcp[13] & 0x12U) == 0x12U);  // SYN+ACK
+    const uint32_t sseq0 = (static_cast<uint32_t>(sa_tcp[4]) << 24) |
+                           (static_cast<uint32_t>(sa_tcp[5]) << 16) |
+                           (static_cast<uint32_t>(sa_tcp[6]) << 8) | sa_tcp[7];
+    cseq++;
+    uint32_t sack = sseq0 + 1U;
+    const char* http_req =
+        "GET / HTTP/1.1\r\n"
+        "Host: 10.65.82.1\r\n"
+        "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)\r\n"
+        "Accept: text/html,application/xhtml+xml\r\n"
+        "Accept-Encoding: gzip, deflate\r\n"
+        "Connection: keep-alive\r\n\r\n";
+    auto req_pkt = build_eth_ipv4_tcp(
+        ap_mac, sta_mac, offered_ip, board::kApIp, cport, 80U, cseq, sack,
+        0x18U /*PSH+ACK*/, 16384U, reinterpret_cast<const uint8_t*>(http_req),
+        std::strlen(http_req));
+    cseq += static_cast<uint32_t>(std::strlen(http_req));
+    assert(sta.send_eth(req_pkt.data(), req_pkt.size()));
+
+    std::vector<uint8_t> http_stream;
+    bool got_fin = false;
+    size_t rx_segs = 0U;
+    size_t ooo_segs = 0U;
+    int last_prog = 0;
+    for (int iter = 0; iter < 2000 && !got_fin; iter++) {
+      pump(1);
+      bool need_ack = false;
+      int dup_acks_to_send = 0;
+      while (true) {
+        const size_t n = sta.recv_eth(rx, sizeof(rx));
+        if (n == 0U) break;
+        if (n < 54U || rx[12] != 0x08U || rx[13] != 0x00U || rx[23] != 6U) {
+          continue;
+        }
+        const uint8_t* tcp = rx + 14U + 20U;
+        const uint16_t dst_p =
+            static_cast<uint16_t>((static_cast<uint16_t>(tcp[2]) << 8) | tcp[3]);
+        if (dst_p != cport) continue;
+        assert(verify_ipv4_tcp_checksum(rx, n));
+        assert((tcp[13] & 0x04U) == 0U);  // Must NOT receive RST!
+        rx_segs++;
+        const uint16_t ip_tot =
+            static_cast<uint16_t>((static_cast<uint16_t>(rx[16]) << 8) | rx[17]);
+        const size_t thlen = static_cast<size_t>((tcp[12] >> 4) & 0x0FU) * 4U;
+        const size_t dlen =
+            (ip_tot > 20U + thlen) ? static_cast<size_t>(ip_tot - 20U - thlen) : 0U;
+        const uint32_t seg_seq = (static_cast<uint32_t>(tcp[4]) << 24) |
+                                 (static_cast<uint32_t>(tcp[5]) << 16) |
+                                 (static_cast<uint32_t>(tcp[6]) << 8) | tcp[7];
+        if (seg_seq == sack && dlen > 0U) {
+          http_stream.insert(http_stream.end(), tcp + thlen, tcp + thlen + dlen);
+          sack += static_cast<uint32_t>(dlen);
+          last_prog = iter;
+          need_ack = true;
+        } else if (dlen > 0U && seg_seq > sack) {
+          ooo_segs++;
+          dup_acks_to_send++;
+        }
+        if ((tcp[13] & 0x01U) != 0U && seg_seq + dlen == sack) {
+          sack++;
+          got_fin = true;
+          need_ack = true;
+        }
+      }
+      if (need_ack) {
+        auto ack_pkt = build_eth_ipv4_tcp(
+            ap_mac, sta_mac, offered_ip, board::kApIp, cport, 80U, cseq, sack,
+            got_fin ? 0x11U /*FIN+ACK*/ : 0x10U /*ACK*/, 16384U, nullptr, 0U);
+        assert(sta.send_eth(ack_pkt.data(), ack_pkt.size()));
+      }
+      // RFC 5681: send one dupACK per out-of-order segment so fast retransmit triggers.
+      for (int d = 0; d < dup_acks_to_send && !got_fin; d++) {
+        auto dup = build_eth_ipv4_tcp(ap_mac, sta_mac, offered_ip, board::kApIp,
+                                      cport, 80U, cseq, sack, 0x10U, 16384U,
+                                      nullptr, 0U);
+        assert(sta.send_eth(dup.data(), dup.size()));
+      }
+    }
+    if (!got_fin) {
+      std::printf("  DIAG HTTP GET / (%s): stream=%zu B (want ~%zu), rx_segs=%zu, ooo=%zu, last_prog=%d, ap_tx=%u, ap_rx=%u\n",
+                  label, http_stream.size(), twai_web_index_html_gz_len + 189U,
+                  rx_segs, ooo_segs, last_prog, ap.stats().data_tx, ap.stats().data_rx);
+    }
+    assert(got_fin);
+    pump(4);
+    const char* hdr_end = nullptr;
+    for (size_t i = 0; i + 3U < http_stream.size(); i++) {
+      if (http_stream[i] == '\r' && http_stream[i + 1U] == '\n' &&
+          http_stream[i + 2U] == '\r' && http_stream[i + 3U] == '\n') {
+        hdr_end = reinterpret_cast<const char*>(http_stream.data() + i + 4U);
+        break;
+      }
+    }
+    assert(hdr_end != nullptr);
+    const size_t body_off =
+        static_cast<size_t>(hdr_end - reinterpret_cast<const char*>(http_stream.data()));
+    const size_t body_len = http_stream.size() - body_off;
+    assert(body_len == twai_web_index_html_gz_len);
+    assert(std::memcmp(http_stream.data() + body_off, twai_web_index_html_gz,
+                       twai_web_index_html_gz_len) == 0);
+    std::printf("  PASS  HTTP GET / [%s] full gzipped Web GUI (%zu B exact match + valid csums + FIN, segs=%zu ooo=%zu)\n",
+                label, body_len, rx_segs, ooo_segs);
+  };
+
+  run_http_get_test(45001U, 1460U, "MSS=1460");
+  run_http_get_test(45002U, 1448U, "MSS=1448");
+  run_http_get_test(45003U, 0U, "MSS=536");
+
+  // 7) WebSocket GET /ws upgrade -> 101 + initial status JSON + client get_status
+  //    round-trip + Ping->Pong + server binary CAN broadcast
+  {
+    const uint16_t cport = 45010U;
+    uint32_t cseq = 0x20000001U;
+    auto syn = build_eth_ipv4_tcp(ap_mac, sta_mac, offered_ip, board::kApIp,
+                                  cport, 80U, cseq, 0U, 0x02U, 16384U, nullptr,
+                                  0U, 1460U);
+    assert(sta.send_eth(syn.data(), syn.size()));
+    const size_t sa_n = wait_tcp(rx, cport);
+    assert(sa_n >= 54U);
+    assert(verify_ipv4_tcp_checksum(rx, sa_n));
+    const uint8_t* sa_tcp = rx + 34U;
+    const uint32_t sseq0 = (static_cast<uint32_t>(sa_tcp[4]) << 24) |
+                           (static_cast<uint32_t>(sa_tcp[5]) << 16) |
+                           (static_cast<uint32_t>(sa_tcp[6]) << 8) | sa_tcp[7];
+    cseq++;
+    uint32_t sack = sseq0 + 1U;
+    const char* ws_req =
+        "GET /ws HTTP/1.1\r\n"
+        "Host: 10.65.82.1\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: keep-alive, Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
+        "Origin: http://10.65.82.1\r\n\r\n";
+    auto req_pkt = build_eth_ipv4_tcp(
+        ap_mac, sta_mac, offered_ip, board::kApIp, cport, 80U, cseq, sack,
+        0x18U, 16384U, reinterpret_cast<const uint8_t*>(ws_req),
+        std::strlen(ws_req));
+    cseq += static_cast<uint32_t>(std::strlen(ws_req));
+    assert(sta.send_eth(req_pkt.data(), req_pkt.size()));
+
+    auto drain_ws = [&](std::vector<uint8_t>& out, size_t min_bytes) {
+      for (int iter = 0; iter < 40; iter++) {
+        pump(1);
+        bool ack = false;
+        while (true) {
+          const size_t n = sta.recv_eth(rx, sizeof(rx));
+          if (n == 0U) break;
+          if (n < 54U || rx[12] != 0x08U || rx[13] != 0x00U || rx[23] != 6U) {
+            continue;
+          }
+          const uint8_t* tcp = rx + 34U;
+          const uint16_t dst_p =
+              static_cast<uint16_t>((static_cast<uint16_t>(tcp[2]) << 8) | tcp[3]);
+          if (dst_p != cport) continue;
+          assert(verify_ipv4_tcp_checksum(rx, n));
+          const uint16_t ip_tot =
+              static_cast<uint16_t>((static_cast<uint16_t>(rx[16]) << 8) | rx[17]);
+          const size_t thlen = static_cast<size_t>((tcp[12] >> 4) & 0x0FU) * 4U;
+          const size_t dlen =
+              (ip_tot > 20U + thlen) ? static_cast<size_t>(ip_tot - 20U - thlen) : 0U;
+          const uint32_t seg_seq = (static_cast<uint32_t>(tcp[4]) << 24) |
+                                   (static_cast<uint32_t>(tcp[5]) << 16) |
+                                   (static_cast<uint32_t>(tcp[6]) << 8) | tcp[7];
+          if (dlen > 0U && seg_seq == sack) {
+            out.insert(out.end(), tcp + thlen, tcp + thlen + dlen);
+            sack += static_cast<uint32_t>(dlen);
+            ack = true;
+          }
+        }
+        if (ack) {
+          auto ack_pkt = build_eth_ipv4_tcp(ap_mac, sta_mac, offered_ip,
+                                            board::kApIp, cport, 80U, cseq,
+                                            sack, 0x10U, 16384U, nullptr, 0U);
+          assert(sta.send_eth(ack_pkt.data(), ack_pkt.size()));
+        }
+        if (out.size() >= min_bytes) break;
+      }
+    };
+
+    std::vector<uint8_t> ws_stream;
+    drain_ws(ws_stream, 150U);
+    assert(net.ws_client_count() == 1U);
+    std::string hdr_str(ws_stream.begin(), ws_stream.end());
+    assert(hdr_str.find("HTTP/1.1 101 Switching Protocols") != std::string::npos);
+    assert(hdr_str.find("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") != std::string::npos);
+    assert(hdr_str.find("{\"type\":\"status\",\"ok\":true}") != std::string::npos);
+
+    // Send masked client text frame: {"type":"get_status"}
+    const char* get_st = "{\"type\":\"get_status\"}";
+    const size_t gslen = std::strlen(get_st);
+    const uint8_t mask[4] = {0x37U, 0xFAU, 0x21U, 0x3DU};
+    std::vector<uint8_t> ws_tx(6U + gslen, 0U);
+    ws_tx[0] = 0x81U;  // FIN + Text
+    ws_tx[1] = static_cast<uint8_t>(0x80U | gslen);
+    std::memcpy(ws_tx.data() + 2U, mask, 4U);
+    for (size_t i = 0; i < gslen; i++) {
+      ws_tx[6U + i] = static_cast<uint8_t>(get_st[i]) ^ mask[i & 3U];
+    }
+    auto gs_pkt = build_eth_ipv4_tcp(ap_mac, sta_mac, offered_ip, board::kApIp,
+                                     cport, 80U, cseq, sack, 0x18U, 16384U,
+                                     ws_tx.data(), ws_tx.size());
+    cseq += static_cast<uint32_t>(ws_tx.size());
+    assert(sta.send_eth(gs_pkt.data(), gs_pkt.size()));
+
+    std::vector<uint8_t> ws_reply;
+    drain_ws(ws_reply, 29U);
+    assert(ws_reply.size() >= 29U);
+    assert(ws_reply[0] == 0x81U);
+    assert(net.ws_rx_count() == 1U);
+    assert(net.ws_tx_count() == 2U);
+    std::string reply_str(ws_reply.begin() + 2, ws_reply.end());
+    assert(reply_str == "{\"type\":\"status\",\"ok\":true}");
+
+    // Server broadcasts binary CAN envelope over WS
+    const uint8_t fake_env[8] = {0x35U, 0x29U, 0x01U, 0x00U, 0xAAU, 0xBBU, 0xCCU, 0xDDU};
+    net.broadcast_ws_binary(fake_env, sizeof(fake_env));
+    std::vector<uint8_t> ws_bin;
+    drain_ws(ws_bin, 10U);
+    assert(ws_bin.size() == 10U);
+    assert(ws_bin[0] == 0x82U && ws_bin[1] == 8U);
+    assert(std::memcmp(ws_bin.data() + 2U, fake_env, sizeof(fake_env)) == 0);
+    std::printf("  PASS  WebSocket GET /ws -> 101 + status + client get_status + binary broadcast\n");
+  }
+
+  std::printf("All end-to-end lwIP DHCP/ARP/ICMP/HTTP/WS integration tests passed!\n");
   return 0;
 }
