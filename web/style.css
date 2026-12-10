@@ -8,6 +8,7 @@
   --ink: #242620;
   --muted: #5c6670;
   --accent: #FF8000;
+  --accent-border: #b85300;
   --accent-ink: #b85300;
   --accent-bg: rgba(255, 128, 0, 0.13);
   --pass: #1f883d;
@@ -38,6 +39,7 @@
     --ink: #e4e9ee;
     --muted: #9aa5b1;
     --accent: #FF8000;
+    --accent-border: #a64d00;
     --accent-ink: #ff9c38;
     --accent-bg: rgba(255, 128, 0, 0.16);
     --pass: #3fb950;
@@ -158,11 +160,11 @@ header.topbar {
 }
 
 .seg button {
-  border: 0;
+  border: 1px solid transparent;
   background: transparent;
   color: var(--muted);
   font: 600 12px/1 var(--sans);
-  padding: 0 9px;
+  padding: 0 8px;
   border-radius: 4px;
   cursor: pointer;
   display: inline-flex;
@@ -171,6 +173,7 @@ header.topbar {
 
 .seg button.active {
   background: var(--accent);
+  border-color: var(--accent-border);
   color: #14171a;
 }
 
@@ -303,7 +306,7 @@ input:focus, select:focus, textarea:focus {
 
 .btn-primary {
   background: var(--accent);
-  border-color: var(--accent);
+  border-color: var(--accent-border);
   color: #14171a;
 }
 
