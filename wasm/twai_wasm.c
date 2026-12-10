@@ -299,45 +299,9 @@ WASM_EXPORT uint32_t twai_crc16(uint32_t seed, uint32_t ptr, uint32_t len)
     return (uint32_t)dc_crc16((uint16_t)seed, (const uint8_t*)(uintptr_t)ptr, (size_t)len);
 }
 
-/* ---- DroneCAN Chapter 4.2 UDP framing & bridge envelope ----------------------------------- */
-
-WASM_EXPORT int32_t twai_udp_pack(uint32_t can_id, uint32_t extended, uint32_t canfd,
-                                  uint32_t data_ptr, uint32_t data_len,
-                                  uint32_t out_ptr, uint32_t out_cap)
+static int32_t unpack_udp_slice(const uint8_t* u, uint32_t udp_len, twai_frame_info_t* out)
 {
-    return pack_udp_internal(can_id, extended != 0U, canfd != 0U,
-                             (const uint8_t*)(uintptr_t)data_ptr, data_len,
-                             (uint8_t*)(uintptr_t)out_ptr, out_cap);
-}
-
-WASM_EXPORT int32_t twai_udp_unpack(uint32_t pkt_ptr, uint32_t pkt_len)
-{
-    const uint8_t* p = (const uint8_t*)(uintptr_t)pkt_ptr;
-    if (p == NULL || pkt_len < 10U) {
-        return DC_ERR_SHORT;
-    }
-    memset(&g_rx_frame_info, 0, sizeof(g_rx_frame_info));
-
-    uint32_t udp_off = 0U;
-    uint32_t udp_len = pkt_len;
-    const uint16_t magic0 = dc_rd16(p);
-
-    if (magic0 == TWAI_BRIDGE_TS_MAGIC) {
-        if (pkt_len < 22U) {
-            return DC_ERR_SHORT;
-        }
-        const uint8_t meta = p[2];
-        g_rx_frame_info.dir = (uint8_t)((meta >> 7) & 1U);
-        g_rx_frame_info.iface = (uint8_t)(meta & 0x7FU);
-        g_rx_frame_info.timestamp_us = dc_rd64(&p[4]);
-        udp_off = 12U;
-        udp_len = pkt_len - 12U;
-    } else if (magic0 != TWAI_UDP_MAGIC) {
-        return DC_ERR_ARGUMENT;
-    }
-
-    const uint8_t* u = &p[udp_off];
-    if (udp_len < 10U || udp_len > 74U) {
+    if (u == NULL || udp_len < 10U || udp_len > 74U) {
         return DC_ERR_ARGUMENT;
     }
     const uint16_t magic = dc_rd16(&u[0]);
@@ -362,16 +326,81 @@ WASM_EXPORT int32_t twai_udp_unpack(uint32_t pkt_ptr, uint32_t pkt_len)
         return DC_RX_BAD_FRAME;
     }
 
-    g_rx_frame_info.can_id = message_id & 0x1FFFFFFFU;
-    g_rx_frame_info.extended = extended ? 1U : 0U;
-    g_rx_frame_info.canfd = canfd ? 1U : 0U;
-    g_rx_frame_info.data_len = (uint16_t)data_len;
-    g_rx_frame_info.udp_len = (uint16_t)udp_len;
+    out->can_id = message_id & 0x1FFFFFFFU;
+    out->extended = extended ? 1U : 0U;
+    out->canfd = canfd ? 1U : 0U;
+    out->data_len = (uint16_t)data_len;
+    out->udp_len = (uint16_t)udp_len;
     if (data_len > 0U) {
-        memcpy(g_rx_frame_info.data, &u[10], data_len);
+        memcpy(out->data, &u[10], data_len);
     }
-    memcpy(g_rx_frame_info.udp, u, udp_len);
+    memcpy(out->udp, u, udp_len);
     return (int32_t)data_len;
+}
+
+/* ---- DroneCAN Chapter 4.2 UDP framing (native UDP multicast) ------------------------------ */
+
+WASM_EXPORT int32_t twai_udp_pack(uint32_t can_id, uint32_t extended, uint32_t canfd,
+                                  uint32_t data_ptr, uint32_t data_len,
+                                  uint32_t out_ptr, uint32_t out_cap)
+{
+    return pack_udp_internal(can_id, extended != 0U, canfd != 0U,
+                             (const uint8_t*)(uintptr_t)data_ptr, data_len,
+                             (uint8_t*)(uintptr_t)out_ptr, out_cap);
+}
+
+WASM_EXPORT int32_t twai_udp_unpack(uint32_t pkt_ptr, uint32_t pkt_len)
+{
+    const uint8_t* p = (const uint8_t*)(uintptr_t)pkt_ptr;
+    if (p == NULL || pkt_len < 10U) {
+        return DC_ERR_SHORT;
+    }
+    memset(&g_rx_frame_info, 0, sizeof(g_rx_frame_info));
+    return unpack_udp_slice(p, pkt_len, &g_rx_frame_info);
+}
+
+/* ---- WebSocket binary envelope framing (0x2935 header + inner 0x2934 UDP packet) ---------- */
+
+WASM_EXPORT int32_t twai_ws_pack(uint32_t can_id, uint32_t extended, uint32_t canfd,
+                                 uint32_t dir, uint32_t iface, uint64_t ts_us,
+                                 uint32_t data_ptr, uint32_t data_len,
+                                 uint32_t out_ptr, uint32_t out_cap)
+{
+    uint8_t* out = (uint8_t*)(uintptr_t)out_ptr;
+    if (out == NULL || out_cap < 22U) {
+        return DC_ERR_BUFFER;
+    }
+    int32_t ulen = pack_udp_internal(can_id, extended != 0U, canfd != 0U,
+                                     (const uint8_t*)(uintptr_t)data_ptr, data_len,
+                                     &out[12], out_cap - 12U);
+    if (ulen < 0) {
+        return ulen;
+    }
+    out[0] = (uint8_t)(TWAI_BRIDGE_TS_MAGIC & 0xFFU);
+    out[1] = (uint8_t)((TWAI_BRIDGE_TS_MAGIC >> 8) & 0xFFU);
+    out[2] = (uint8_t)(((dir != 0U) ? 0x80U : 0x00U) | (iface & 0x7FU));
+    out[3] = 0U;
+    for (uint32_t i = 0U; i < 8U; i++) {
+        out[4U + i] = (uint8_t)((ts_us >> (8U * i)) & 0xFFU);
+    }
+    return 12 + ulen;
+}
+
+WASM_EXPORT int32_t twai_ws_unpack(uint32_t env_ptr, uint32_t env_len)
+{
+    const uint8_t* p = (const uint8_t*)(uintptr_t)env_ptr;
+    if (p == NULL || env_len < 22U) {
+        return DC_ERR_SHORT;
+    }
+    if (dc_rd16(p) != TWAI_BRIDGE_TS_MAGIC) {
+        return DC_ERR_ARGUMENT;
+    }
+    memset(&g_rx_frame_info, 0, sizeof(g_rx_frame_info));
+    const uint8_t meta = p[2];
+    g_rx_frame_info.dir = (uint8_t)((meta >> 7) & 1U);
+    g_rx_frame_info.iface = (uint8_t)(meta & 0x7FU);
+    g_rx_frame_info.timestamp_us = dc_rd64(&p[4]);
+    return unpack_udp_slice(&p[12], env_len - 12U, &g_rx_frame_info);
 }
 
 /* ---- RX frame ingestion ------------------------------------------------------------------- */

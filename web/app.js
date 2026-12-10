@@ -209,7 +209,7 @@ async function boot() {
       nowUs,
     });
     for (const f of txFrames) {
-      transport.sendUdpFrame(f.udp);
+      transport.sendFrame(f);
       ingestFrame({
         timestampUs: f.timestampUs,
         canId: f.canId,
@@ -252,7 +252,7 @@ async function boot() {
         ? frame.udp
         : wasm.udpPack({ canId: frame.canId, extended: frame.extended, canfd: frame.canfd, data: frame.data });
       if (target === 'tx') {
-        transport.sendUdpFrame(udp);
+        transport.sendFrame({ ...frame, timestampUs: nowUs });
       }
       ingestFrame({
         ...frame,

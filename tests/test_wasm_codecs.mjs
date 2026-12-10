@@ -44,7 +44,7 @@ await test('schema loads all 147 standard types with metadata and constants', ()
   assert.equal(fRead.dtid, 48);
 });
 
-await test('DroneCAN Chapter 4.2 UDP pack/unpack round-trip (classic, CAN FD, timestamped)', () => {
+await test('DroneCAN Chapter 4.2 UDP and 0x2935 WebSocket envelope framing stay strictly separated', () => {
   const payload = hexToBytes('2A00000001003412');
   const udp = dc.udpPack({ canId: 0x1801552A, extended: true, canfd: false, data: payload });
   assert.equal(udp.length, 10 + payload.length);
@@ -58,24 +58,38 @@ await test('DroneCAN Chapter 4.2 UDP pack/unpack round-trip (classic, CAN FD, ti
   assert.equal(unpacked.canfd, false);
   assert.equal(bytesToHex(unpacked.data), '2A00000001003412');
 
+  // Bare 0x2934 UDP frame must be rejected by wsUnpack (WebSocket is envelope-only).
+  assert.equal(dc.wsUnpack(udp).ok, false);
+
   // Corrupt CRC must be rejected.
   const bad = udp.slice();
   bad[2] ^= 0xFF;
   assert.equal(dc.udpUnpack(bad).ok, false);
 
-  // Timestamped 0x2935 bridge envelope.
-  const env = new Uint8Array(12 + udp.length);
-  const dv = new DataView(env.buffer);
-  dv.setUint16(0, 0x2935, true);
-  env[2] = 0x82; // tx echo, iface 2
-  dv.setBigUint64(4, 1234567890123n, true);
-  env.set(udp, 12);
-  const envOut = dc.udpUnpack(env);
+  // 0x2935 WebSocket envelope round-trip via wsPack / wsUnpack.
+  const env = dc.wsPack({
+    canId: 0x1801552A,
+    extended: true,
+    canfd: false,
+    dir: 'tx',
+    iface: 2,
+    timestampUs: 1234567890123n,
+    data: payload,
+  });
+  assert.equal(env.length, 12 + udp.length);
+  assert.equal(env[0], 0x35);
+  assert.equal(env[1], 0x29);
+  assert.equal(bytesToHex(env.subarray(12)), bytesToHex(udp));
+  // Envelope must be rejected by bare udpUnpack.
+  assert.equal(dc.udpUnpack(env).ok, false);
+
+  const envOut = dc.wsUnpack(env);
   assert.equal(envOut.ok, true);
   assert.equal(envOut.timestampUs, 1234567890123n);
   assert.equal(envOut.dir, 'tx');
   assert.equal(envOut.iface, 2);
   assert.equal(envOut.canId, 0x1801552A);
+  assert.equal(bytesToHex(envOut.udp), bytesToHex(udp));
 
   // CAN FD packet with 16 bytes.
   const fdData = new Uint8Array(16).fill(0xAB);

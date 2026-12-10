@@ -55,6 +55,20 @@ def wrap_timestamped(udp_pkt: bytes, ts_us: int | None = None, is_tx: bool = Fal
     return struct.pack("<HBBQ", BRIDGE_TS_MAGIC, meta, 0, ts_us) + udp_pkt
 
 
+def unwrap_ws_envelope(env: bytes) -> tuple[bytes, int, bool, int] | None:
+    """Validate a 0x2935 WebSocket envelope and return (inner_udp_pkt, ts_us, is_tx, iface)."""
+    if len(env) < 22 or len(env) > 86:
+        return None
+    magic, meta, _reserved, ts_us = struct.unpack_from("<HBBQ", env, 0)
+    if magic != BRIDGE_TS_MAGIC:
+        return None
+    inner = env[12:]
+    inner_magic, crc = struct.unpack_from("<HH", inner, 0)
+    if inner_magic != MCAST_MAGIC or crc != crc16_ccitt_false(inner[4:]):
+        return None
+    return inner, ts_us, bool(meta & 0x80), meta & 0x7F
+
+
 def ws_encode_frame(opcode: int, payload: bytes) -> bytes:
     n = len(payload)
     header = bytearray([0x80 | (opcode & 0x0F)])
@@ -304,15 +318,20 @@ class DevBridgeServer:
                                 self._apply_config(msg)
                         except Exception:
                             pass
-                    elif opcode == 0x2:  # binary DroneCAN UDP packet from browser
+                    elif opcode == 0x2:  # binary 0x2935 WebSocket envelope from browser
+                        unwrapped = unwrap_ws_envelope(payload)
+                        if unwrapped is None:
+                            continue
+                        inner_udp, _ts_us, _is_tx, iface = unwrapped
                         self.config["stats"]["tx_frames"] += 1
                         if self._mcast_out is not None:
                             try:
-                                self._mcast_out.send(payload)
+                                # Broadcast bare Chapter 4.2 DroneCAN UDP packet per spec.
+                                self._mcast_out.send(inner_udp)
                             except OSError:
                                 pass
-                        # Echo to other connected WebSocket clients
-                        self.broadcast_ws(0x2, wrap_timestamped(payload, is_tx=True), exclude=conn)
+                        # Echo timestamped 0x2935 envelope to other connected WebSocket clients.
+                        self.broadcast_ws(0x2, wrap_timestamped(inner_udp, is_tx=True, iface=iface), exclude=conn)
                 return
 
             if path_only in ("/", "/index.html"):

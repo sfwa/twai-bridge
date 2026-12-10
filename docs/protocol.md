@@ -29,18 +29,19 @@ Standard web browsers (including in-browser WebAssembly) cannot open raw UDP soc
 
 ### 2.2 WebSocket CAN/UDP Stream (`ws://<host>/ws`)
 
-Binary WebSocket frames carry DroneCAN UDP packets directly. Two binary frame formats are accepted by the GUI (auto-detected by the first 2 bytes, little-endian):
-
-1. **Bare DroneCAN UDP packet (`magic == 0x2934`)** — identical to Chapter 4.2 UDP datagram bytes. Used for browser → bridge TX and optionally for bridge → browser RX (browser assigns monotonic receive timestamp).
-2. **Timestamped Bridge Envelope (`magic == 0x2935`)** — preferred for bridge → browser RX so hardware capture timestamps are preserved:
+Every binary WebSocket frame in **both** directions (bridge → browser and browser → bridge) uses a single fixed 12-byte timestamped envelope wrapping the exact Chapter 4.2 DroneCAN UDP packet. Bare `0x2934` frames are **not** used on `/ws` (they are broadcast directly on UDP multicast `239.65.82.<B>:57732` per the DroneCAN specification):
 
 | Offset | Type | Field |
 | ---: | --- | --- |
 | 0 | `uint16 LE` | `magic = 0x2935` |
-| 2 | `uint8` | `meta`: bit 7 = direction (`0` RX from CAN, `1` TX echo), bits 6..0 = interface index |
+| 2 | `uint8` | `meta`: bit 7 = direction (`0` RX from CAN, `1` TX), bits 6..0 = interface index |
 | 3 | `uint8` | `reserved = 0` |
-| 4 | `uint64 LE` | `timestamp_us` (bridge monotonic microseconds) |
-| 12 | `uint8[10..74]` | Inner DroneCAN UDP packet starting with `0x2934` |
+| 4 | `uint64 LE` | `timestamp_us` (monotonic microseconds: bridge hardware clock on RX, sender clock or `0` on TX) |
+| 12 | `uint8[10..74]` | Inner DroneCAN Chapter 4.2 UDP packet starting with `0x2934` |
+
+Bridge forwarding behavior:
+- **CAN RX → Network:** The bridge constructs the inner `0x2934` packet once, broadcasts bytes `[12..end)` over UDP multicast `239.65.82.<B>:57732`, and sends the full `0x2935` envelope to connected `/ws` clients.
+- **Browser `/ws` TX → CAN + UDP:** The bridge validates `magic == 0x2935` and the inner `0x2934` magic/CRC-16, broadcasts the inner bytes `[12..end)` over UDP multicast `239.65.82.<B>:57732` per spec, and queues the decoded CAN frame on TWAI.
 
 ### 2.3 Control Messages (WebSocket Text JSON & HTTP `/api/*`)
 

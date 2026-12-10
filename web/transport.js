@@ -1,7 +1,9 @@
 /* Transport manager connecting the browser GUI to either:
  *   1. ESP32-C3 TWAI-Bridge HTTP/WebSocket endpoint (ws://<host>/ws) carrying
- *      DroneCAN Chapter 4.2 UDP packets (0x2934) or timestamped bridge frames (0x2935)
- *      + JSON control/status frames (node allocator / static / dynamic mode).
+ *      timestamped bridge envelopes (0x2935 header + inner 0x2934 DroneCAN UDP
+ *      packet) + JSON control/status frames (allocator / static / dynamic mode).
+ *      The bridge broadcasts the inner 0x2934 DroneCAN UDP packets directly over
+ *      UDP multicast per the DroneCAN Chapter 4.2 specification.
  *   2. Built-in in-browser Demo Bus simulator (runs 100% offline in WASM).
  *   3. Offline analysis mode (for inspecting & replaying uploaded capture vectors).
  */
@@ -77,9 +79,9 @@ export class BridgeTransport {
         return;
       }
       const bytes = new Uint8Array(ev.data);
-      const parsed = this.wasm.udpUnpack(bytes);
+      const parsed = this.wasm.wsUnpack(bytes);
       if (!parsed.ok) {
-        this.onError(`Dropped invalid UDP packet (${parsed.error})`);
+        this.onError(`Dropped invalid WS envelope (${parsed.error})`);
         return;
       }
       if (parsed.timestampUs === 0n) {
@@ -149,9 +151,18 @@ export class BridgeTransport {
     this.onStateChange({ mode: this.mode, host: this.host });
   }
 
-  sendUdpFrame(udpBytes) {
+  sendFrame(frame) {
     if (this.mode === 'connected' && this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(udpBytes);
+      const env = this.wasm.wsPack({
+        canId: frame.canId,
+        extended: frame.extended !== false,
+        canfd: Boolean(frame.canfd),
+        dir: 'tx',
+        iface: frame.iface || 0,
+        timestampUs: frame.timestampUs || (BigInt(Date.now()) * 1000n),
+        data: frame.data,
+      });
+      this.ws.send(env);
       return true;
     }
     return this.mode === 'demo';

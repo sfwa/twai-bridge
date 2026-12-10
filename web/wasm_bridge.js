@@ -381,6 +381,41 @@ export class DroneCanWasm {
     return { ok: true, ...this._readFrameInfo(this.frameInfoPtr) };
   }
 
+  wsPack({ canId, extended = true, canfd = false, dir = 'tx', iface = 0, timestampUs = 0n, data }) {
+    const payload = data instanceof Uint8Array ? data : new Uint8Array(data || []);
+    const ts = typeof timestampUs === 'bigint' ? timestampUs : BigInt(Math.max(0, Math.floor(timestampUs)));
+    this._memU8().set(payload, this.ioPtr);
+    const n = this.e.twai_ws_pack(
+      canId >>> 0,
+      extended ? 1 : 0,
+      canfd ? 1 : 0,
+      dir === 'tx' ? 1 : 0,
+      iface & 0x7F,
+      ts,
+      this.ioPtr,
+      payload.length,
+      this.auxPtr,
+      this.auxSize
+    );
+    if (n < 0) {
+      throw new Error(`twai_ws_pack failed: ${errorName(n)}`);
+    }
+    return this._memU8().slice(this.auxPtr, this.auxPtr + n);
+  }
+
+  wsUnpack(envBytes) {
+    const env = envBytes instanceof Uint8Array ? envBytes : new Uint8Array(envBytes);
+    if (env.length > this.ioSize) {
+      return { ok: false, error: 'Envelope exceeds scratch buffer', errorCode: -6 };
+    }
+    this._memU8().set(env, this.ioPtr);
+    const rc = this.e.twai_ws_unpack(this.ioPtr, env.length);
+    if (rc < 0) {
+      return { ok: false, error: errorName(rc), errorCode: rc };
+    }
+    return { ok: true, ...this._readFrameInfo(this.frameInfoPtr) };
+  }
+
   _readFrameInfo(ptr) {
     const dv = this._memDV();
     const u8 = this._memU8();
