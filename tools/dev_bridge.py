@@ -145,9 +145,13 @@ class DevBridgeServer:
             "hardware": "Host Bridge / ESP32-C3 Emulator",
             "firmware_version": "0.1.0-dev",
             "ip": host,
+            "dhcp_range": "10.65.82.128-10.65.82.192",
             "udp_mcast": f"{MCAST_BASE}.{mcast_bus if mcast_bus is not None else 0}:{MCAST_PORT}",
             "transport": "udp-mcast" if mcast_bus is not None else "sim-only",
+            "wifi_ssid": "twai-bridge DEV001",
+            "wifi_password": "twai-dev001",
             "can_bitrate": 1000000,
+            "can_bitrate_active": 1000000,
             "can_fd": False,
             "node_mode": "allocator",
             "node_id": 127,
@@ -248,9 +252,18 @@ class DevBridgeServer:
             self._stop.wait(1.0)
 
     def _apply_config(self, patch: dict) -> dict:
-        for k in ("node_mode", "static_node_id", "preferred_node_id", "allocator_min_id", "allocator_max_id", "can_bitrate", "can_fd"):
+        for k in (
+            "node_mode", "static_node_id", "preferred_node_id",
+            "allocator_min_id", "allocator_max_id", "can_bitrate", "can_fd",
+            "wifi_ssid", "wifi_password",
+        ):
             if k in patch:
                 self.config[k] = patch[k]
+        if self.config["node_mode"] == "allocator" and int(self.config["can_bitrate"]) == 0:
+            self.config["can_bitrate"] = 1000000
+        self.config["can_bitrate_active"] = (
+            1000000 if int(self.config["can_bitrate"]) == 0 else int(self.config["can_bitrate"])
+        )
         if self.config["node_mode"] in ("allocator", "static"):
             self.config["node_id"] = int(self.config["static_node_id"])
         else:

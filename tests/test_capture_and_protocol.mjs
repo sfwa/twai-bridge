@@ -34,6 +34,14 @@ import {
   DroneCanProtocolManager,
 } from '../web/protocol.js';
 import {
+  CobsStreamDecoder,
+  SERIAL_FRAME_CAN_ENV,
+  SERIAL_FRAME_JSON,
+  cobsDecode,
+  cobsEncode,
+  packSerialFrame,
+} from '../web/transport.js';
+import {
   DroneCanWasm,
   TRANSFER_MESSAGE,
   TRANSFER_REQUEST,
@@ -323,8 +331,43 @@ await test('config_store persists UI and bridge configuration to localStorage an
   assert.deepEqual(reparsed.ui.plotter.charts, loaded.ui.plotter.charts);
 
   assert.throws(() => parseConfigJson('{"format":"twai-bridge-capture-v1"}'), /Unsupported config format/);
+  // Auto TWAI bitrate (0) allowed for static/dynamic, clamped to 1 Mbps for allocator
+  const autoStatic = parseConfigJson(JSON.stringify({
+    bridge: { node_mode: 'static', can_bitrate: 0, wifi_ssid: 'twai-bridge ABCDEF', wifi_password: 'twai-abcdef' },
+  }));
+  assert.equal(autoStatic.bridge.can_bitrate, 0);
+  assert.equal(autoStatic.bridge.wifi_ssid, 'twai-bridge ABCDEF');
+  assert.equal(autoStatic.bridge.wifi_password, 'twai-abcdef');
+  const autoAlloc = parseConfigJson(JSON.stringify({
+    bridge: { node_mode: 'allocator', can_bitrate: 0 },
+  }));
+  assert.equal(autoAlloc.bridge.can_bitrate, 1000000);
+
   clearConfigStorage(storage);
   assert.equal(loadConfigFromStorage(storage), null);
+});
+
+await test('COBS WebSerial framing round-trips zero-heavy binary envelopes and JSON control frames across split chunks', () => {
+  const sample = new Uint8Array([0x00, 0x11, 0x00, 0x00, 0x22, 0x33, 0x00]);
+  const enc = cobsEncode(sample);
+  assert.ok(!enc.includes(0));
+  assert.deepEqual(cobsDecode(enc), sample);
+
+  const jsonBytes = new TextEncoder().encode('{"type":"get_status"}');
+  const envBytes = new Uint8Array([0x35, 0x29, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x29]);
+  const wire = new Uint8Array([...packSerialFrame(SERIAL_FRAME_JSON, jsonBytes), ...packSerialFrame(SERIAL_FRAME_CAN_ENV, envBytes)]);
+
+  const received = [];
+  const dec = new CobsStreamDecoder((t, p) => received.push({ t, p: new Uint8Array(p) }));
+  // Feed 3 bytes at a time to simulate arbitrary USB CDC chunking
+  for (let i = 0; i < wire.length; i += 3) {
+    dec.push(wire.subarray(i, i + 3));
+  }
+  assert.equal(received.length, 2);
+  assert.equal(received[0].t, SERIAL_FRAME_JSON);
+  assert.equal(new TextDecoder().decode(received[0].p), '{"type":"get_status"}');
+  assert.equal(received[1].t, SERIAL_FRAME_CAN_ENV);
+  assert.deepEqual(received[1].p, envBytes);
 });
 
 await test('bundled dist/index.html inline JS parses cleanly, has zero native selects, and embeds valid WASM archive', async () => {

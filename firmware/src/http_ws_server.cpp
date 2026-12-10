@@ -1,0 +1,497 @@
+#include "http_ws_server.hpp"
+
+#include <cstdio>
+#include <cstring>
+
+#include "web_assets.h"
+
+namespace twai_bridge {
+
+bool HttpWsServer::start(uint16_t port, const Callbacks& cb) {
+  stop();
+  cb_ = cb;
+  for (size_t i = 0; i < kMaxConns; i++) {
+    slots_[i] = ConnSlot{};
+    slots_[i].server = this;
+    slots_[i].index = static_cast<int>(i);
+  }
+
+  struct tcp_pcb* pcb = tcp_new_ip_type(IPADDR_TYPE_V4);
+  if (pcb == nullptr) return false;
+  if (tcp_bind(pcb, IP_ADDR_ANY, port) != ERR_OK) {
+    tcp_close(pcb);
+    return false;
+  }
+  struct tcp_pcb* lpcb = tcp_listen_with_backlog(pcb, 4U);
+  if (lpcb == nullptr) {
+    tcp_close(pcb);
+    return false;
+  }
+  listen_pcb_ = lpcb;
+  tcp_arg(listen_pcb_, this);
+  tcp_accept(listen_pcb_, on_accept);
+  return true;
+}
+
+void HttpWsServer::stop() {
+  for (auto& s : slots_) {
+    if (s.pcb != nullptr) {
+      close_slot(s, true);
+    }
+  }
+  if (listen_pcb_ != nullptr) {
+    tcp_arg(listen_pcb_, nullptr);
+    tcp_close(listen_pcb_);
+    listen_pcb_ = nullptr;
+  }
+}
+
+size_t HttpWsServer::ws_client_count() const {
+  size_t n = 0U;
+  for (const auto& s : slots_) {
+    if (s.mode == SlotMode::websocket && s.pcb != nullptr) n++;
+  }
+  return n;
+}
+
+void HttpWsServer::close_slot(ConnSlot& slot, bool abort_conn) {
+  struct tcp_pcb* pcb = slot.pcb;
+  slot.pcb = nullptr;
+  slot.mode = SlotMode::unused;
+  slot.rx_len = 0U;
+  slot.asset_offset = 0U;
+  slot.idle_ticks = 0U;
+  if (pcb == nullptr) return;
+
+  tcp_arg(pcb, nullptr);
+  tcp_recv(pcb, nullptr);
+  tcp_sent(pcb, nullptr);
+  tcp_poll(pcb, nullptr, 0U);
+  tcp_err(pcb, nullptr);
+  if (abort_conn) {
+    tcp_abort(pcb);
+  } else if (tcp_close(pcb) != ERR_OK) {
+    tcp_abort(pcb);
+  }
+}
+
+err_t HttpWsServer::on_accept(void* arg, struct tcp_pcb* newpcb, err_t err) {
+  auto* self = static_cast<HttpWsServer*>(arg);
+  if (self == nullptr || newpcb == nullptr || err != ERR_OK) {
+    return ERR_VAL;
+  }
+
+  ConnSlot* free_slot = nullptr;
+  for (auto& s : self->slots_) {
+    if (s.mode == SlotMode::unused && s.pcb == nullptr) {
+      free_slot = &s;
+      break;
+    }
+  }
+  if (free_slot == nullptr) {
+    tcp_abort(newpcb);
+    return ERR_ABRT;
+  }
+
+  free_slot->pcb = newpcb;
+  free_slot->mode = SlotMode::http_reading;
+  free_slot->rx_len = 0U;
+  free_slot->asset_offset = 0U;
+  free_slot->idle_ticks = 0U;
+
+  tcp_arg(newpcb, free_slot);
+  tcp_recv(newpcb, on_recv);
+  tcp_sent(newpcb, on_sent);
+  tcp_poll(newpcb, on_poll, 4U);  // ~2 s poll interval
+  tcp_err(newpcb, on_err);
+  return ERR_OK;
+}
+
+void HttpWsServer::on_err(void* arg, err_t) {
+  auto* slot = static_cast<ConnSlot*>(arg);
+  if (slot == nullptr) return;
+  // lwIP already freed pcb before invoking tcp_err.
+  slot->pcb = nullptr;
+  slot->mode = SlotMode::unused;
+  slot->rx_len = 0U;
+  slot->asset_offset = 0U;
+}
+
+err_t HttpWsServer::on_poll(void* arg, struct tcp_pcb*) {
+  auto* slot = static_cast<ConnSlot*>(arg);
+  if (slot == nullptr || slot->server == nullptr) return ERR_OK;
+  if (slot->mode == SlotMode::http_sending_asset) {
+    slot->server->pump_asset_chunk(*slot);
+    return ERR_OK;
+  }
+  if (slot->mode != SlotMode::websocket) {
+    slot->idle_ticks++;
+    if (slot->idle_ticks >= 5U) {
+      slot->server->close_slot(*slot, false);
+    }
+  }
+  return ERR_OK;
+}
+
+err_t HttpWsServer::on_sent(void* arg, struct tcp_pcb*, u16_t) {
+  auto* slot = static_cast<ConnSlot*>(arg);
+  if (slot == nullptr || slot->server == nullptr) return ERR_OK;
+  if (slot->mode == SlotMode::http_sending_asset) {
+    slot->server->pump_asset_chunk(*slot);
+  } else if (slot->mode == SlotMode::http_closing) {
+    slot->server->close_slot(*slot, false);
+  }
+  return ERR_OK;
+}
+
+err_t HttpWsServer::on_recv(void* arg, struct tcp_pcb* tpcb, struct pbuf* p,
+                            err_t err) {
+  auto* slot = static_cast<ConnSlot*>(arg);
+  if (slot == nullptr || slot->server == nullptr) {
+    if (p != nullptr) pbuf_free(p);
+    return ERR_OK;
+  }
+  if (p == nullptr || err != ERR_OK) {
+    if (p != nullptr) pbuf_free(p);
+    slot->server->close_slot(*slot, false);
+    return ERR_OK;
+  }
+
+  slot->idle_ticks = 0U;
+  const size_t space = sizeof(slot->rx_buf) - slot->rx_len;
+  const size_t take = p->tot_len < space ? p->tot_len : space;
+  if (take > 0U) {
+    pbuf_copy_partial(p, slot->rx_buf + slot->rx_len,
+                      static_cast<u16_t>(take), 0U);
+    slot->rx_len += take;
+  }
+  tcp_recved(tpcb, p->tot_len);
+  pbuf_free(p);
+
+  if (take == 0U && slot->rx_len >= sizeof(slot->rx_buf)) {
+    slot->server->close_slot(*slot, false);
+    return ERR_OK;
+  }
+
+  if (slot->mode == SlotMode::http_reading) {
+    slot->server->handle_http_rx(*slot);
+  } else if (slot->mode == SlotMode::websocket) {
+    slot->server->handle_ws_rx(*slot);
+  }
+  return ERR_OK;
+}
+
+void HttpWsServer::send_http_response(ConnSlot& slot, const char* status_line,
+                                      const char* content_type,
+                                      const char* body, size_t body_len) {
+  if (slot.pcb == nullptr) return;
+  char hdr[288];
+  const int hlen = std::snprintf(
+      hdr, sizeof(hdr),
+      "HTTP/1.1 %s\r\n"
+      "Content-Type: %s\r\n"
+      "Access-Control-Allow-Origin: *\r\n"
+      "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+      "Access-Control-Allow-Headers: Content-Type\r\n"
+      "Content-Length: %lu\r\n"
+      "Connection: close\r\n\r\n",
+      status_line, content_type, static_cast<unsigned long>(body_len));
+  if (hlen <= 0) {
+    close_slot(slot, false);
+    return;
+  }
+  if (tcp_write(slot.pcb, hdr, static_cast<u16_t>(hlen), TCP_WRITE_FLAG_COPY) !=
+      ERR_OK) {
+    close_slot(slot, true);
+    return;
+  }
+  if (body != nullptr && body_len > 0U) {
+    if (tcp_write(slot.pcb, body, static_cast<u16_t>(body_len),
+                  TCP_WRITE_FLAG_COPY) != ERR_OK) {
+      close_slot(slot, true);
+      return;
+    }
+  }
+  slot.mode = SlotMode::http_closing;
+  (void)tcp_output(slot.pcb);
+}
+
+void HttpWsServer::pump_asset_chunk(ConnSlot& slot) {
+  if (slot.pcb == nullptr) return;
+  while (slot.asset_offset < twai_web_index_html_gz_len) {
+    const u16_t avail = tcp_sndbuf(slot.pcb);
+    if (avail == 0U) break;
+    const size_t rem = twai_web_index_html_gz_len - slot.asset_offset;
+    const u16_t chunk =
+        rem < avail ? static_cast<u16_t>(rem) : avail;
+    // Zero-copy write directly from flash-resident twai_web_index_html_gz[].
+    const err_t err = tcp_write(slot.pcb,
+                                twai_web_index_html_gz + slot.asset_offset,
+                                chunk, 0U);
+    if (err == ERR_MEM) break;
+    if (err != ERR_OK) {
+      close_slot(slot, true);
+      return;
+    }
+    slot.asset_offset += chunk;
+  }
+  (void)tcp_output(slot.pcb);
+  if (slot.asset_offset >= twai_web_index_html_gz_len) {
+    slot.mode = SlotMode::http_closing;
+  }
+}
+
+bool HttpWsServer::send_ws_frame(ConnSlot& slot, uint8_t opcode,
+                                 const uint8_t* payload, size_t len) {
+  if (slot.pcb == nullptr || slot.mode != SlotMode::websocket) return false;
+  const size_t flen = http_ws::encode_ws_frame(
+      opcode, payload, len, ws_tx_scratch_, sizeof(ws_tx_scratch_));
+  if (flen == 0U || tcp_sndbuf(slot.pcb) < flen) return false;
+  if (tcp_write(slot.pcb, ws_tx_scratch_, static_cast<u16_t>(flen),
+                TCP_WRITE_FLAG_COPY) != ERR_OK) {
+    return false;
+  }
+  (void)tcp_output(slot.pcb);
+  return true;
+}
+
+void HttpWsServer::handle_http_rx(ConnSlot& slot) {
+  http_ws::HttpRequest req{};
+  const auto st = http_ws::parse_http_request(
+      reinterpret_cast<const char*>(slot.rx_buf), slot.rx_len, req);
+  if (st == http_ws::ParseStatus::incomplete) return;
+  if (st == http_ws::ParseStatus::invalid) {
+    send_http_response(slot, "400 Bad Request", "text/plain", "Bad Request",
+                       11U);
+    return;
+  }
+
+  // CORS preflight
+  if (req.method == http_ws::HttpMethod::options) {
+    send_http_response(slot, "204 No Content", "text/plain", nullptr, 0U);
+    return;
+  }
+
+  // WebSocket upgrade on /ws
+  if (req.method == http_ws::HttpMethod::get &&
+      std::strcmp(req.path, "/ws") == 0 && req.is_ws_upgrade) {
+    char accept[32]{};
+    if (!http_ws::compute_ws_accept(req.ws_key, accept, sizeof(accept))) {
+      send_http_response(slot, "400 Bad Request", "text/plain",
+                         "Bad WebSocket Key", 17U);
+      return;
+    }
+    char resp[192];
+    const int rlen = std::snprintf(
+        resp, sizeof(resp),
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Accept: %s\r\n\r\n",
+        accept);
+    if (rlen <= 0 ||
+        tcp_write(slot.pcb, resp, static_cast<u16_t>(rlen),
+                  TCP_WRITE_FLAG_COPY) != ERR_OK) {
+      close_slot(slot, true);
+      return;
+    }
+    (void)tcp_output(slot.pcb);
+
+    // Shift any pipelined WS bytes after HTTP header.
+    const size_t extra = slot.rx_len - req.header_end_offset;
+    if (extra > 0U) {
+      std::memmove(slot.rx_buf, slot.rx_buf + req.header_end_offset, extra);
+    }
+    slot.rx_len = extra;
+    slot.mode = SlotMode::websocket;
+
+    // Immediately push current status JSON to the newly connected browser.
+    if (cb_.format_status != nullptr) {
+      const size_t jlen =
+          cb_.format_status(json_scratch_, sizeof(json_scratch_), cb_.ctx);
+      if (jlen > 0U) {
+        (void)send_ws_frame(
+            slot, 0x01U, reinterpret_cast<const uint8_t*>(json_scratch_), jlen);
+      }
+    }
+    if (slot.rx_len > 0U) {
+      handle_ws_rx(slot);
+    }
+    return;
+  }
+
+  // Static pre-compressed Web GUI from XIP flash (GET / or /index.html)
+  if (req.method == http_ws::HttpMethod::get &&
+      (std::strcmp(req.path, "/") == 0 ||
+       std::strcmp(req.path, "/index.html") == 0)) {
+    if (req.if_none_match[0] != '\0' &&
+        std::strcmp(req.if_none_match, TWAI_WEB_INDEX_ETAG) == 0) {
+      char hdr[192];
+      const int hlen = std::snprintf(
+          hdr, sizeof(hdr),
+          "HTTP/1.1 304 Not Modified\r\n"
+          "ETag: %s\r\n"
+          "Cache-Control: public, max-age=3600\r\n"
+          "Connection: close\r\n\r\n",
+          TWAI_WEB_INDEX_ETAG);
+      if (hlen > 0 &&
+          tcp_write(slot.pcb, hdr, static_cast<u16_t>(hlen),
+                    TCP_WRITE_FLAG_COPY) == ERR_OK) {
+        slot.mode = SlotMode::http_closing;
+        (void)tcp_output(slot.pcb);
+      } else {
+        close_slot(slot, true);
+      }
+      return;
+    }
+
+    char hdr[256];
+    const int hlen = std::snprintf(
+        hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/html; charset=utf-8\r\n"
+        "Content-Encoding: gzip\r\n"
+        "ETag: %s\r\n"
+        "Cache-Control: public, max-age=3600\r\n"
+        "Content-Length: %lu\r\n"
+        "Connection: close\r\n\r\n",
+        TWAI_WEB_INDEX_ETAG,
+        static_cast<unsigned long>(twai_web_index_html_gz_len));
+    if (hlen <= 0 ||
+        tcp_write(slot.pcb, hdr, static_cast<u16_t>(hlen),
+                  TCP_WRITE_FLAG_COPY) != ERR_OK) {
+      close_slot(slot, true);
+      return;
+    }
+    slot.asset_offset = 0U;
+    slot.mode = SlotMode::http_sending_asset;
+    pump_asset_chunk(slot);
+    return;
+  }
+
+  // REST status endpoint
+  if (req.method == http_ws::HttpMethod::get &&
+      std::strcmp(req.path, "/api/status") == 0) {
+    size_t jlen = 0U;
+    if (cb_.format_status != nullptr) {
+      jlen = cb_.format_status(json_scratch_, sizeof(json_scratch_), cb_.ctx);
+    }
+    send_http_response(slot, "200 OK", "application/json", json_scratch_, jlen);
+    return;
+  }
+
+  // REST config endpoint
+  if (req.method == http_ws::HttpMethod::post &&
+      std::strcmp(req.path, "/api/config") == 0) {
+    if (req.header_end_offset + req.content_length > sizeof(slot.rx_buf)) {
+      send_http_response(slot, "413 Payload Too Large", "text/plain",
+                         "Payload Too Large", 17U);
+      return;
+    }
+    if (slot.rx_len < req.header_end_offset + req.content_length) {
+      return;  // Wait for remaining POST body bytes.
+    }
+    const char* body =
+        reinterpret_cast<const char*>(slot.rx_buf + req.header_end_offset);
+    bool ok = true;
+    if (cb_.apply_config != nullptr) {
+      ok = cb_.apply_config(body, req.content_length, cb_.ctx);
+    }
+    if (!ok) {
+      send_http_response(slot, "400 Bad Request", "application/json",
+                         "{\"error\":\"invalid config\"}", 26U);
+      return;
+    }
+    size_t jlen = 0U;
+    if (cb_.format_status != nullptr) {
+      jlen = cb_.format_status(json_scratch_, sizeof(json_scratch_), cb_.ctx);
+    }
+    send_http_response(slot, "200 OK", "application/json", json_scratch_, jlen);
+    return;
+  }
+
+  send_http_response(slot, "404 Not Found", "text/plain", "Not Found", 9U);
+}
+
+void HttpWsServer::handle_ws_rx(ConnSlot& slot) {
+  while (slot.mode == SlotMode::websocket && slot.rx_len >= 2U) {
+    http_ws::WsFrameView fv{};
+    const auto st = http_ws::decode_ws_frame_inplace(
+        slot.rx_buf, slot.rx_len, sizeof(slot.rx_buf) - 16U, fv);
+    if (st == http_ws::ParseStatus::incomplete) break;
+    if (st == http_ws::ParseStatus::invalid) {
+      close_slot(slot, false);
+      return;
+    }
+
+    const uint8_t* payload = slot.rx_buf + fv.payload_offset;
+    const size_t plen = fv.payload_len;
+
+    if (fv.opcode == 0x08U) {  // Close
+      (void)send_ws_frame(slot, 0x08U, nullptr, 0U);
+      close_slot(slot, false);
+      return;
+    }
+    if (fv.opcode == 0x09U) {  // Ping -> Pong
+      (void)send_ws_frame(slot, 0x0AU, payload, plen);
+    } else if (fv.opcode == 0x01U) {  // Text JSON control
+      const char* txt = reinterpret_cast<const char*>(payload);
+      auto has_token = [](const char* s, size_t n, const char* tok) -> bool {
+        const size_t tlen = std::strlen(tok);
+        if (tlen == 0U || tlen > n) return false;
+        for (size_t i = 0; i + tlen <= n; i++) {
+          if (std::memcmp(s + i, tok, tlen) == 0) return true;
+        }
+        return false;
+      };
+      if (has_token(txt, plen, "\"get_status\"")) {
+        if (cb_.format_status != nullptr) {
+          const size_t jlen =
+              cb_.format_status(json_scratch_, sizeof(json_scratch_), cb_.ctx);
+          if (jlen > 0U) {
+            (void)send_ws_frame(
+                slot, 0x01U, reinterpret_cast<const uint8_t*>(json_scratch_),
+                jlen);
+          }
+        }
+      } else if (cb_.apply_config != nullptr) {
+        (void)cb_.apply_config(txt, plen, cb_.ctx);
+      }
+    } else if (fv.opcode == 0x02U) {  // Binary 0x2935 CAN envelope
+      if (cb_.on_can_envelope != nullptr) {
+        cb_.on_can_envelope(payload, plen, slot.index, cb_.ctx);
+      }
+    }
+
+    const size_t rem = slot.rx_len - fv.consumed;
+    if (rem > 0U) {
+      std::memmove(slot.rx_buf, slot.rx_buf + fv.consumed, rem);
+    }
+    slot.rx_len = rem;
+  }
+}
+
+void HttpWsServer::broadcast_ws_text(const char* json, size_t len,
+                                     int exclude_slot) {
+  if (json == nullptr || len == 0U) return;
+  for (auto& s : slots_) {
+    if (s.mode == SlotMode::websocket && s.pcb != nullptr &&
+        s.index != exclude_slot) {
+      (void)send_ws_frame(s, 0x01U, reinterpret_cast<const uint8_t*>(json),
+                          len);
+    }
+  }
+}
+
+void HttpWsServer::broadcast_ws_binary(const uint8_t* env, size_t len,
+                                       int exclude_slot) {
+  if (env == nullptr || len == 0U) return;
+  for (auto& s : slots_) {
+    if (s.mode == SlotMode::websocket && s.pcb != nullptr &&
+        s.index != exclude_slot) {
+      (void)send_ws_frame(s, 0x02U, env, len);
+    }
+  }
+}
+
+}  // namespace twai_bridge

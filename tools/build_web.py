@@ -186,11 +186,14 @@ def main() -> int:
         raise SystemExit("Could not locate <script type=\"module\" src=\"./app.js\"></script> in web/index.html")
 
     args.dist_dir.mkdir(parents=True, exist_ok=True)
+    site_dir = args.dist_dir / "site"
+    site_dir.mkdir(parents=True, exist_ok=True)
     html_bytes = html_out.encode("utf-8")
     gz_bytes = gzip.compress(html_bytes, compresslevel=9, mtime=0)
     etag = hashlib.sha256(gz_bytes).hexdigest()[:16]
 
     (args.dist_dir / "index.html").write_bytes(html_bytes)
+    (site_dir / "index.html").write_bytes(html_bytes)
     (args.dist_dir / "index.html.gz").write_bytes(gz_bytes)
     (args.dist_dir / "web_assets.h").write_text(
         format_web_assets_header(gz_bytes, etag, len(html_bytes), len(wasm_raw)),

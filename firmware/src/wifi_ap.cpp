@@ -1,0 +1,742 @@
+#include "wifi_ap.hpp"
+
+#include <cstring>
+
+namespace twai_bridge {
+
+namespace {
+
+using namespace mucore::wifi;
+
+constexpr uint8_t kBcastMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+constexpr uint8_t kSupportedRates[8] = {0x82, 0x84, 0x8B, 0x96,
+                                        0x0C, 0x12, 0x18, 0x24};
+constexpr uint8_t kExtSupportedRates[4] = {0x30, 0x48, 0x60, 0x6C};
+
+constexpr uint64_t kEapolRetryUs = 500000ULL;
+constexpr uint8_t kMaxEapolRetries = 5U;
+constexpr uint64_t kClientIdleTimeoutUs = 120000000ULL;  // 120 s
+constexpr uint64_t kClientAuthTimeoutUs = 15000000ULL;   // 15 s
+constexpr uint64_t kPhyPollIntervalUs = 100000ULL;       // 100 ms
+
+inline bool mac_equal(const uint8_t a[6], const uint8_t b[6]) {
+  return std::memcmp(a, b, 6U) == 0;
+}
+
+inline uint16_t load_le16(const uint8_t* p) {
+  return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) |
+                               (static_cast<uint16_t>(p[1]) << 8));
+}
+
+inline void store_le16(uint8_t* p, uint16_t v) {
+  p[0] = static_cast<uint8_t>(v & 0xFFU);
+  p[1] = static_cast<uint8_t>((v >> 8) & 0xFFU);
+}
+
+inline void store_le64(uint8_t* p, uint64_t v) {
+  for (int i = 0; i < 8; i++) {
+    p[i] = static_cast<uint8_t>(v & 0xFFU);
+    v >>= 8;
+  }
+}
+
+inline uint16_t load_be16(const uint8_t* p) {
+  return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) |
+                               static_cast<uint16_t>(p[1]));
+}
+
+inline bool append_ie(uint8_t* buf, size_t cap, size_t& pos, uint8_t id,
+                      const uint8_t* data, size_t len) {
+  if (len > 255U || pos + 2U + len > cap) return false;
+  buf[pos++] = id;
+  buf[pos++] = static_cast<uint8_t>(len);
+  if (len > 0U && data != nullptr) {
+    std::memcpy(buf + pos, data, len);
+    pos += len;
+  }
+  return true;
+}
+
+void write_mgmt_hdr(uint8_t* out, uint8_t subtype, const uint8_t addr1[6],
+                    const uint8_t addr2[6], const uint8_t addr3[6],
+                    uint16_t seq_num) {
+  out[0] = static_cast<uint8_t>((subtype & 0x0FU) << 4);
+  out[1] = 0x00U;
+  store_le16(out + 2U, 0x003CU);
+  std::memcpy(out + 4U, addr1, 6U);
+  std::memcpy(out + 10U, addr2, 6U);
+  std::memcpy(out + 16U, addr3, 6U);
+  store_le16(out + 22U, static_cast<uint16_t>((seq_num & 0x0FFFU) << 4));
+}
+
+}  // namespace
+
+WifiAp::WifiAp(mucore::hal::WifiMac& mac, crypto::Aes128BlockFn aes_fn)
+    : mac_(mac),
+      aes_fn_(aes_fn != nullptr ? aes_fn : crypto::default_aes128_encrypt_fn()) {}
+
+bool WifiAp::start(const uint8_t ap_mac[6], const ApConfig& cfg,
+                   uint64_t now_us) {
+  if (ap_mac == nullptr || cfg.ssid == nullptr || cfg.ssid[0] == '\0') {
+    return false;
+  }
+  if (running_) stop();
+
+  std::memcpy(ap_mac_, ap_mac, 6U);
+  if (!mac_.open(ap_mac_)) return false;
+
+  running_ = true;
+  if (!reconfigure(cfg, now_us)) {
+    stop();
+    return false;
+  }
+  return true;
+}
+
+bool WifiAp::reconfigure(const ApConfig& cfg, uint64_t now_us) {
+  if (!running_ || cfg.ssid == nullptr || cfg.ssid[0] == '\0') return false;
+
+  const size_t slen = std::strlen(cfg.ssid);
+  if (slen == 0U || slen > 32U) return false;
+
+  const size_t plen = cfg.passphrase != nullptr ? std::strlen(cfg.passphrase) : 0U;
+  if (plen > 0U && (plen < 8U || plen > 63U)) return false;
+
+  for (auto& c : clients_) {
+    if (c.state != ClientState::unused) {
+      drop_client(c, true, 3U);
+    }
+  }
+  eth_rx_.clear();
+
+  std::memset(ssid_, 0, sizeof(ssid_));
+  std::memcpy(ssid_, cfg.ssid, slen);
+  ssid_len_ = slen;
+  channel_ = (cfg.channel >= 1U && cfg.channel <= 13U) ? cfg.channel : 6U;
+  beacon_interval_tu_ = cfg.beacon_interval_tu >= 20U ? cfg.beacon_interval_tu : 100U;
+  data_rate_ = cfg.data_rate;
+  use_wpa2_ = (plen >= 8U);
+
+  if (use_wpa2_) {
+    crypto::derive_pmk(cfg.passphrase, plen,
+                       reinterpret_cast<const uint8_t*>(ssid_), ssid_len_,
+                       pmk_);
+    generate_gtk(now_us);
+  } else {
+    std::memset(pmk_, 0, sizeof(pmk_));
+    std::memset(gtk_, 0, sizeof(gtk_));
+  }
+
+  // SoftAP RX filter: RA = ap_mac_ (programmed by mac_.open), BSSID filter OFF
+  // so wildcard-BSSID Probe Requests arrive, mgmt_and_data = true.
+  (void)mac_.set_channel(channel_, 0U);
+  mac_.set_bssid_filter(nullptr, false);
+  mac_.set_scan_filter(false, true);
+
+  last_beacon_us_ = 0ULL;
+  last_phy_poll_us_ = now_us;
+  send_beacon(now_us);
+  return true;
+}
+
+void WifiAp::stop() {
+  if (!running_) return;
+  for (auto& c : clients_) {
+    if (c.state != ClientState::unused) {
+      drop_client(c, true, 3U);
+    }
+  }
+  mac_.close();
+  eth_rx_.clear();
+  running_ = false;
+}
+
+size_t WifiAp::authorized_client_count() const {
+  size_t n = 0U;
+  for (const auto& c : clients_) {
+    if (c.state == ClientState::authorized) n++;
+  }
+  return n;
+}
+
+WifiAp::Client* WifiAp::find_client(const uint8_t mac[6]) {
+  for (auto& c : clients_) {
+    if (c.state != ClientState::unused && mac_equal(c.mac, mac)) {
+      return &c;
+    }
+  }
+  return nullptr;
+}
+
+WifiAp::Client* WifiAp::alloc_client(const uint8_t mac[6], uint64_t now_us) {
+  if (Client* existing = find_client(mac)) {
+    existing->last_seen_us = now_us;
+    return existing;
+  }
+  size_t victim = 0U;
+  bool found_free = false;
+  uint64_t oldest_us = UINT64_MAX;
+  for (size_t i = 0; i < kMaxClients; i++) {
+    if (clients_[i].state == ClientState::unused) {
+      victim = i;
+      found_free = true;
+      break;
+    }
+    if (clients_[i].last_seen_us < oldest_us) {
+      oldest_us = clients_[i].last_seen_us;
+      victim = i;
+    }
+  }
+  if (!found_free) {
+    drop_client(clients_[victim], true, 5U);  // AP unable to handle more STAs
+  }
+  Client& c = clients_[victim];
+  c = Client{};
+  std::memcpy(c.mac, mac, 6U);
+  c.aid = static_cast<uint16_t>(victim + 1U);
+  c.last_seen_us = now_us;
+  return &c;
+}
+
+void WifiAp::drop_client(Client& c, bool send_deauth_frame, uint16_t reason) {
+  if (send_deauth_frame && c.state != ClientState::unused) {
+    uint8_t frame[32]{};
+    const size_t flen =
+        build_deauth(frame, sizeof(frame), c.mac, ap_mac_, ap_mac_, ++tx_seq_,
+                     reason);
+    if (flen > 0U) {
+      (void)mac_.transmit(frame, flen, mucore::hal::WifiTxRate::g_6m, false);
+    }
+  }
+  c = Client{};
+}
+
+void WifiAp::derive_random_bytes(uint8_t* out, size_t n, uint64_t now_us) {
+  // Deterministic-safe + entropy-seeded SHA-1 CTR DRBG (zero heap, no double).
+  uint8_t seed[48]{};
+  std::memcpy(seed, ap_mac_, 6U);
+  std::memcpy(seed + 6U, pmk_, 16U);
+  store_le64(seed + 22U, now_us);
+  size_t done = 0U;
+  while (done < n) {
+    const uint32_t ctr = rng_counter_++;
+    seed[30] = static_cast<uint8_t>(ctr & 0xFFU);
+    seed[31] = static_cast<uint8_t>((ctr >> 8) & 0xFFU);
+    seed[32] = static_cast<uint8_t>((ctr >> 16) & 0xFFU);
+    seed[33] = static_cast<uint8_t>((ctr >> 24) & 0xFFU);
+    uint8_t digest[20]{};
+    crypto::sha1(seed, 34U, digest);
+    const size_t take = (n - done) < 20U ? (n - done) : 20U;
+    std::memcpy(out + done, digest, take);
+    done += take;
+  }
+}
+
+void WifiAp::generate_gtk(uint64_t now_us) {
+  gtk_id_ = (gtk_id_ == 1U) ? 2U : 1U;
+  gtk_tx_pn_ = 1ULL;
+  derive_random_bytes(gtk_, sizeof(gtk_), now_us ^ 0xA55A12345678ULL);
+}
+
+size_t WifiAp::build_beacon_or_probe_body(uint8_t* out, size_t cap,
+                                          uint8_t subtype,
+                                          const uint8_t dst_mac[6],
+                                          uint64_t now_us, bool include_tim) {
+  if (cap < 64U) return 0U;
+  write_mgmt_hdr(out, subtype, dst_mac, ap_mac_, ap_mac_, ++tx_seq_);
+  size_t pos = 24U;
+  // Fixed parameters (12 bytes): Timestamp (8) + Beacon Interval (2) + Cap (2)
+  store_le64(out + pos, now_us);
+  pos += 8U;
+  store_le16(out + pos, beacon_interval_tu_);
+  pos += 2U;
+  const uint16_t cap_info =
+      static_cast<uint16_t>(0x0421U | (use_wpa2_ ? 0x0010U : 0x0000U));
+  store_le16(out + pos, cap_info);
+  pos += 2U;
+
+  if (!append_ie(out, cap, pos, 0U, reinterpret_cast<const uint8_t*>(ssid_),
+                 ssid_len_)) {
+    return 0U;
+  }
+  if (!append_ie(out, cap, pos, 1U, kSupportedRates, sizeof(kSupportedRates))) {
+    return 0U;
+  }
+  if (!append_ie(out, cap, pos, 3U, &channel_, 1U)) {
+    return 0U;
+  }
+  if (include_tim) {
+    static constexpr uint8_t kTim[4] = {0x00U, 0x01U, 0x00U, 0x00U};
+    if (!append_ie(out, cap, pos, 5U, kTim, sizeof(kTim))) return 0U;
+  }
+  static constexpr uint8_t kErp[1] = {0x00U};
+  if (!append_ie(out, cap, pos, 42U, kErp, sizeof(kErp))) return 0U;
+  if (!append_ie(out, cap, pos, 50U, kExtSupportedRates,
+                 sizeof(kExtSupportedRates))) {
+    return 0U;
+  }
+  if (use_wpa2_) {
+    const size_t rsn_len = build_wpa2_rsn_ie(out + pos, cap - pos, 4U);
+    if (rsn_len == 0U) return 0U;
+    pos += rsn_len;
+  }
+  return pos;
+}
+
+void WifiAp::send_beacon(uint64_t now_us) {
+  const size_t len = build_beacon_or_probe_body(
+      tx_mpdu_buf_, sizeof(tx_mpdu_buf_), kMgmtBeacon, kBcastMac, now_us, true);
+  if (len > 0U &&
+      mac_.transmit(tx_mpdu_buf_, len, mucore::hal::WifiTxRate::g_6m, false)) {
+    stats_.beacons_tx++;
+  }
+  last_beacon_us_ = now_us;
+}
+
+void WifiAp::send_probe_resp(const uint8_t dst_mac[6], uint64_t now_us) {
+  const size_t len = build_beacon_or_probe_body(
+      tx_mpdu_buf_, sizeof(tx_mpdu_buf_), kMgmtProbeResp, dst_mac, now_us,
+      false);
+  if (len > 0U &&
+      mac_.transmit(tx_mpdu_buf_, len, mucore::hal::WifiTxRate::g_6m, true)) {
+    stats_.probe_resp_tx++;
+  }
+}
+
+void WifiAp::send_auth_resp(const uint8_t dst_mac[6], uint16_t status) {
+  uint8_t frame[32]{};
+  write_mgmt_hdr(frame, kMgmtAuth, dst_mac, ap_mac_, ap_mac_, ++tx_seq_);
+  store_le16(frame + 24U, 0U);  // Open System
+  store_le16(frame + 26U, 2U);  // Auth sequence #2 (AP -> STA)
+  store_le16(frame + 28U, status);
+  (void)mac_.transmit(frame, 30U, mucore::hal::WifiTxRate::g_6m, true);
+}
+
+void WifiAp::send_assoc_resp(const uint8_t dst_mac[6], bool reassoc,
+                             uint16_t aid, uint16_t status) {
+  uint8_t frame[96]{};
+  const uint8_t sub = reassoc ? 3U : kMgmtAssocResp;
+  write_mgmt_hdr(frame, sub, dst_mac, ap_mac_, ap_mac_, ++tx_seq_);
+  const uint16_t cap_info =
+      static_cast<uint16_t>(0x0421U | (use_wpa2_ ? 0x0010U : 0x0000U));
+  store_le16(frame + 24U, cap_info);
+  store_le16(frame + 26U, status);
+  store_le16(frame + 28U, static_cast<uint16_t>(0xC000U | (aid & 0x3FFFU)));
+  size_t pos = 30U;
+  (void)append_ie(frame, sizeof(frame), pos, 1U, kSupportedRates,
+                  sizeof(kSupportedRates));
+  (void)append_ie(frame, sizeof(frame), pos, 50U, kExtSupportedRates,
+                  sizeof(kExtSupportedRates));
+  (void)mac_.transmit(frame, pos, mucore::hal::WifiTxRate::g_6m, true);
+}
+
+bool WifiAp::transmit_data_to(const uint8_t addr1[6], const uint8_t src_mac[6],
+                              uint16_t ethertype, const uint8_t* payload,
+                              size_t payload_len, const uint8_t* tk_or_gtk,
+                              uint8_t key_id, uint64_t& pn, bool encrypt,
+                              bool wait_for_ack,
+                              mucore::hal::WifiTxRate rate) {
+  uint8_t hdr[24]{};
+  // FromDS = 1, ToDS = 0: addr1 = DA, addr2 = BSSID (AP), addr3 = SA.
+  if (build_data_header(hdr, sizeof(hdr), false, true, addr1, ap_mac_, src_mac,
+                        ++tx_seq_) != 24U) {
+    return false;
+  }
+  const size_t llc_len = build_llc_snap(llc_scratch_, sizeof(llc_scratch_),
+                                        ethertype, payload, payload_len);
+  if (llc_len == 0U) return false;
+
+  size_t mpdu_len = 0U;
+  if (encrypt) {
+    if (tk_or_gtk == nullptr) return false;
+    mpdu_len = crypto::ccmp_encrypt(tk_or_gtk, key_id, pn, hdr, 24U,
+                                    llc_scratch_, llc_len, tx_mpdu_buf_,
+                                    sizeof(tx_mpdu_buf_), aes_fn_);
+    if (mpdu_len == 0U) return false;
+    pn++;
+  } else {
+    if (24U + llc_len > sizeof(tx_mpdu_buf_)) return false;
+    std::memcpy(tx_mpdu_buf_, hdr, 24U);
+    std::memcpy(tx_mpdu_buf_ + 24U, llc_scratch_, llc_len);
+    mpdu_len = 24U + llc_len;
+  }
+
+  return mac_.transmit(tx_mpdu_buf_, mpdu_len, rate, wait_for_ack);
+}
+
+bool WifiAp::send_eapol_to_client(Client& c, const uint8_t* eapol,
+                                  size_t eapol_len, bool encrypt) {
+  return transmit_data_to(c.mac, ap_mac_, kEtherTypeEapol, eapol, eapol_len,
+                          c.tk, 0U, c.tx_pn, encrypt, true,
+                          mucore::hal::WifiTxRate::g_6m);
+}
+
+void WifiAp::send_eapol_m1(Client& c, uint64_t now_us) {
+  uint8_t m1[160]{};
+  const uint16_t info = static_cast<uint16_t>(
+      kKeyInfoVersionAes | kKeyInfoPairwise | kKeyInfoAck);
+  const size_t len = build_eapol_key(m1, sizeof(m1), info, 16U,
+                                     c.replay_counter, c.anonce, nullptr, 0U,
+                                     nullptr);
+  if (len > 0U) {
+    (void)send_eapol_to_client(c, m1, len, false);
+    c.last_eapol_tx_us = now_us;
+  }
+}
+
+void WifiAp::send_eapol_m3(Client& c, uint64_t now_us) {
+  // Key Data plaintext = RSN IE (22 B) + GTK KDE (24 B) + 0xDD 0x00 pad (2 B) = 48 B.
+  uint8_t plain_kd[64]{};
+  size_t pos = build_wpa2_rsn_ie(plain_kd, sizeof(plain_kd), 4U);
+  if (pos != 22U) return;
+
+  // GTK KDE (IEEE 802.11i Table 12-6): Type=0xDD, Len=22, OUI=00:0F:AC, DataType=1.
+  plain_kd[pos++] = 0xDDU;
+  plain_kd[pos++] = 22U;
+  plain_kd[pos++] = 0x00U;
+  plain_kd[pos++] = 0x0FU;
+  plain_kd[pos++] = 0xACU;
+  plain_kd[pos++] = 0x01U;
+  plain_kd[pos++] = static_cast<uint8_t>(gtk_id_ & 0x03U);
+  plain_kd[pos++] = 0x00U;
+  std::memcpy(plain_kd + pos, gtk_, 16U);
+  pos += 16U;
+
+  // Pad to 8-byte boundary with 0xDD followed by 0x00s (RFC 3394 / 802.11i).
+  if ((pos & 7U) != 0U) {
+    plain_kd[pos++] = 0xDDU;
+    while ((pos & 7U) != 0U) {
+      plain_kd[pos++] = 0x00U;
+    }
+  }
+
+  uint8_t wrapped_kd[80]{};
+  size_t wrapped_len = 0U;
+  if (!crypto::aes_key_wrap(c.kek, plain_kd, pos, wrapped_kd,
+                            sizeof(wrapped_kd), wrapped_len, aes_fn_)) {
+    return;
+  }
+
+  uint8_t m3[256]{};
+  const uint16_t info = static_cast<uint16_t>(
+      kKeyInfoVersionAes | kKeyInfoPairwise | kKeyInfoInstall | kKeyInfoAck |
+      kKeyInfoMic | kKeyInfoSecure | kKeyInfoEncrypted);
+  const size_t m3_len =
+      build_eapol_key(m3, sizeof(m3), info, 16U, c.replay_counter, c.anonce,
+                      wrapped_kd, static_cast<uint16_t>(wrapped_len), c.kck);
+  if (m3_len > 0U) {
+    (void)send_eapol_to_client(c, m3, m3_len, false);
+    c.last_eapol_tx_us = now_us;
+  }
+}
+
+void WifiAp::handle_eapol(Client& c, const uint8_t* eapol, size_t eapol_len,
+                          uint64_t now_us) {
+  if (!use_wpa2_) return;
+  EapolKeyFrame kf{};
+  if (!parse_eapol_key(eapol, eapol_len, kf)) return;
+
+  const bool pairwise = (kf.key_info & kKeyInfoPairwise) != 0U;
+  const bool ack = (kf.key_info & kKeyInfoAck) != 0U;
+  const bool mic = (kf.key_info & kKeyInfoMic) != 0U;
+  const bool secure = (kf.key_info & kKeyInfoSecure) != 0U;
+  if (!pairwise || ack || !mic) return;
+
+  // Message 2 of 4-way handshake (STA -> AP): Pairwise=1, Mic=1, Secure=0.
+  if (c.state == ClientState::eapol_m1 && !secure) {
+    if (kf.replay_counter != c.replay_counter) return;
+    uint8_t ptk[48]{};
+    crypto::derive_ptk_384(pmk_, ap_mac_, c.mac, c.anonce, kf.key_nonce, ptk);
+    if (!verify_eapol_mic(ptk, eapol, eapol_len)) {
+      stats_.handshakes_fail++;
+      drop_client(c, true, 14U);  // MIC failure
+      return;
+    }
+    std::memcpy(c.kck, ptk, 16U);
+    std::memcpy(c.kek, ptk + 16U, 16U);
+    std::memcpy(c.tk, ptk + 32U, 16U);
+    c.replay_counter++;
+    c.state = ClientState::eapol_m3;
+    c.eapol_retries = 0U;
+    c.last_seen_us = now_us;
+    send_eapol_m3(c, now_us);
+    return;
+  }
+
+  // Message 4 of 4-way handshake (STA -> AP): Pairwise=1, Mic=1, Secure=1.
+  if (c.state == ClientState::eapol_m3 && secure) {
+    if (kf.replay_counter != c.replay_counter) return;
+    if (!verify_eapol_mic(c.kck, eapol, eapol_len)) {
+      stats_.handshakes_fail++;
+      drop_client(c, true, 14U);
+      return;
+    }
+    c.ptk_installed = true;
+    c.tx_pn = 1ULL;
+    c.rx_pn = 0ULL;
+    c.state = ClientState::authorized;
+    c.last_seen_us = now_us;
+    stats_.handshakes_ok++;
+  }
+}
+
+void WifiAp::handle_mgmt(const MacHeader& hdr, const uint8_t* mpdu, size_t len,
+                         uint64_t now_us) {
+  if (hdr.subtype == kMgmtProbeReq) {
+    // Check SSID IE (ID 0): respond to wildcard (len 0) or exact SSID match.
+    bool match = true;
+    size_t pos = hdr.header_len;
+    while (pos + 2U <= len) {
+      const uint8_t id = mpdu[pos];
+      const uint8_t ie_len = mpdu[pos + 1U];
+      pos += 2U;
+      if (pos + ie_len > len) break;
+      if (id == 0U) {
+        match = (ie_len == 0U) ||
+                (ie_len == ssid_len_ &&
+                 std::memcmp(mpdu + pos, ssid_, ssid_len_) == 0);
+        break;
+      }
+      pos += ie_len;
+    }
+    if (match) {
+      send_probe_resp(hdr.addr2, now_us);
+    }
+    return;
+  }
+
+  // Remaining management frames must address our AP MAC.
+  if (!mac_equal(hdr.addr1, ap_mac_)) return;
+
+  if (hdr.subtype == kMgmtAuth) {
+    if (len < hdr.header_len + 6U) return;
+    const uint16_t alg = load_le16(mpdu + hdr.header_len);
+    const uint16_t seq = load_le16(mpdu + hdr.header_len + 2U);
+    if (alg != 0U || seq != 1U) {
+      send_auth_resp(hdr.addr2, 13U);  // Unsupported auth algorithm
+      return;
+    }
+    Client* c = alloc_client(hdr.addr2, now_us);
+    if (c == nullptr) return;
+    c->state = ClientState::authenticated;
+    c->ptk_installed = false;
+    c->last_seen_us = now_us;
+    stats_.auth_ok++;
+    send_auth_resp(hdr.addr2, 0U);
+    return;
+  }
+
+  if (hdr.subtype == kMgmtAssocReq || hdr.subtype == 2U /* ReassocReq */) {
+    Client* c = find_client(hdr.addr2);
+    if (c == nullptr) {
+      c = alloc_client(hdr.addr2, now_us);
+    }
+    if (c == nullptr) return;
+    c->last_seen_us = now_us;
+    stats_.assoc_ok++;
+    send_assoc_resp(c->mac, hdr.subtype == 2U, c->aid, 0U);
+
+    if (!use_wpa2_) {
+      c->state = ClientState::authorized;
+      c->ptk_installed = false;
+    } else {
+      c->state = ClientState::eapol_m1;
+      c->ptk_installed = false;
+      c->eapol_retries = 0U;
+      c->replay_counter = 1ULL;
+      derive_random_bytes(c->anonce, sizeof(c->anonce),
+                          now_us ^ (static_cast<uint64_t>(c->aid) << 40));
+      send_eapol_m1(*c, now_us);
+    }
+    return;
+  }
+
+  if (hdr.subtype == kMgmtDeauth || hdr.subtype == kMgmtDisassoc) {
+    if (Client* c = find_client(hdr.addr2)) {
+      drop_client(*c, false);
+    }
+  }
+}
+
+void WifiAp::handle_data(const MacHeader& hdr, const uint8_t* mpdu, size_t len,
+                         uint64_t now_us) {
+  // Ignore Null Data frames (subtype bit 2 set) or non-ToDS frames.
+  if ((hdr.subtype & 0x04U) != 0U) return;
+  if (!hdr.to_ds || hdr.from_ds) return;
+  if (!mac_equal(hdr.addr1, ap_mac_)) return;
+
+  Client* c = find_client(hdr.addr2);
+  if (c == nullptr || c->state == ClientState::unused) return;
+  c->last_seen_us = now_us;
+
+  const uint8_t* llc_body = nullptr;
+  size_t llc_len = 0U;
+
+  if (hdr.protected_frame) {
+    if (!use_wpa2_ || !c->ptk_installed) return;
+    uint64_t pn = 0ULL;
+    uint8_t key_id = 0U;
+    if (!crypto::ccmp_peek_header(mpdu, len, pn, key_id) || key_id != 0U) {
+      return;
+    }
+    if (pn <= c->rx_pn) {
+      stats_.replay_drop++;
+      return;
+    }
+    size_t pt_len = 0U;
+    if (!crypto::ccmp_decrypt(c->tk, mpdu, len, llc_scratch_,
+                              sizeof(llc_scratch_), pt_len, pn, key_id,
+                              aes_fn_)) {
+      stats_.decrypt_fail++;
+      return;
+    }
+    c->rx_pn = pn;
+    llc_body = llc_scratch_;
+    llc_len = pt_len;
+  } else {
+    if (len <= hdr.header_len) return;
+    llc_body = mpdu + hdr.header_len;
+    llc_len = len - hdr.header_len;
+  }
+
+  uint16_t ethertype = 0U;
+  const uint8_t* payload = nullptr;
+  size_t payload_len = 0U;
+  if (!parse_llc_snap(llc_body, llc_len, ethertype, payload, payload_len)) {
+    return;
+  }
+
+  if (ethertype == kEtherTypeEapol) {
+    handle_eapol(*c, payload, payload_len, now_us);
+    return;
+  }
+
+  if (c->state != ClientState::authorized) return;
+  if (use_wpa2_ && !hdr.protected_frame) return;
+
+  // Deliver Ethernet II frame (dst=addr3, src=addr2, ethertype, payload) to
+  // lwIP RX queue.
+  if (14U + payload_len > kMaxEthFrameBytes) return;
+  EthSlot slot{};
+  slot.len = static_cast<uint16_t>(14U + payload_len);
+  std::memcpy(slot.data, hdr.addr3, 6U);
+  std::memcpy(slot.data + 6U, hdr.addr2, 6U);
+  slot.data[12] = static_cast<uint8_t>((ethertype >> 8) & 0xFFU);
+  slot.data[13] = static_cast<uint8_t>(ethertype & 0xFFU);
+  if (payload_len > 0U) {
+    std::memcpy(slot.data + 14U, payload, payload_len);
+  }
+  (void)eth_rx_.push(slot);
+  stats_.data_rx++;
+
+  // Intra-BSS relay: forward unicast frames addressed to another associated
+  // client (or multicast/broadcast to other stations if >1 client connected).
+  const bool is_mcast = (hdr.addr3[0] & 0x01U) != 0U;
+  if (!is_mcast && !mac_equal(hdr.addr3, ap_mac_)) {
+    if (Client* dst_c = find_client(hdr.addr3)) {
+      if (dst_c != c && dst_c->state == ClientState::authorized) {
+        (void)transmit_data_to(dst_c->mac, hdr.addr2, ethertype, payload,
+                               payload_len, dst_c->tk, 0U, dst_c->tx_pn,
+                               use_wpa2_, true, data_rate_);
+      }
+    }
+  }
+}
+
+void WifiAp::handle_rx_mpdu(const uint8_t* mpdu, size_t len, uint64_t now_us) {
+  MacHeader hdr{};
+  if (!parse_mac_header(mpdu, len, hdr)) return;
+  if (hdr.type == kFrameTypeMgmt) {
+    handle_mgmt(hdr, mpdu, len, now_us);
+  } else if (hdr.type == kFrameTypeData) {
+    handle_data(hdr, mpdu, len, now_us);
+  }
+}
+
+void WifiAp::poll(uint64_t now_us) {
+  if (!running_) return;
+
+  // Drain received MPDUs from MAC ring.
+  mucore::hal::WifiRxMeta meta{};
+  for (int i = 0; i < 8; i++) {
+    const size_t n = mac_.receive(rx_mpdu_buf_, sizeof(rx_mpdu_buf_), meta);
+    if (n == 0U) break;
+    handle_rx_mpdu(rx_mpdu_buf_, n, now_us);
+  }
+
+  // Periodic Beacon TX (~102.4 ms).
+  const uint64_t beacon_us = static_cast<uint64_t>(beacon_interval_tu_) * 1024ULL;
+  if (last_beacon_us_ == 0ULL || (now_us - last_beacon_us_) >= beacon_us) {
+    send_beacon(now_us);
+  }
+
+  // EAPOL retries & client timeouts.
+  for (auto& c : clients_) {
+    if (c.state == ClientState::unused) continue;
+    if (c.state == ClientState::eapol_m1 || c.state == ClientState::eapol_m3) {
+      if ((now_us - c.last_eapol_tx_us) >= kEapolRetryUs) {
+        if (c.eapol_retries >= kMaxEapolRetries) {
+          stats_.handshakes_fail++;
+          drop_client(c, true, 15U);  // 4-way handshake timeout
+        } else {
+          c.eapol_retries++;
+          if (c.state == ClientState::eapol_m1) send_eapol_m1(c, now_us);
+          else send_eapol_m3(c, now_us);
+        }
+      }
+    } else if (c.state == ClientState::authenticated) {
+      if ((now_us - c.last_seen_us) >= kClientAuthTimeoutUs) {
+        drop_client(c, false);
+      }
+    } else if (c.state == ClientState::authorized) {
+      if ((now_us - c.last_seen_us) >= kClientIdleTimeoutUs) {
+        drop_client(c, true, 4U);  // Disassociated due to inactivity
+      }
+    }
+  }
+
+  if ((now_us - last_phy_poll_us_) >= kPhyPollIntervalUs) {
+    last_phy_poll_us_ = now_us;
+    mac_.poll();
+  }
+}
+
+bool WifiAp::send_eth(const uint8_t* eth_frame, size_t len) {
+  if (!running_ || eth_frame == nullptr || len < 14U || len > kMaxEthFrameBytes) {
+    return false;
+  }
+  const uint8_t* dst = eth_frame;
+  const uint8_t* src = eth_frame + 6U;
+  const uint16_t ethertype = load_be16(eth_frame + 12U);
+  const uint8_t* payload = eth_frame + 14U;
+  const size_t payload_len = len - 14U;
+
+  if ((dst[0] & 0x01U) != 0U) {
+    // Multicast / Broadcast (ARP, DHCP, DroneCAN 239.65.82.0 multicast!)
+    if (authorized_client_count() == 0U) return false;
+    const bool ok = transmit_data_to(dst, src, ethertype, payload, payload_len,
+                                     gtk_, gtk_id_, gtk_tx_pn_, use_wpa2_,
+                                     false, mucore::hal::WifiTxRate::g_6m);
+    if (ok) stats_.data_tx++;
+    return ok;
+  }
+
+  Client* c = find_client(dst);
+  if (c == nullptr || c->state != ClientState::authorized) return false;
+  const bool ok = transmit_data_to(c->mac, src, ethertype, payload, payload_len,
+                                   c->tk, 0U, c->tx_pn, use_wpa2_, true,
+                                   data_rate_);
+  if (ok) stats_.data_tx++;
+  return ok;
+}
+
+size_t WifiAp::recv_eth(uint8_t* out, size_t max_len) {
+  if (out == nullptr || max_len == 0U) return 0U;
+  EthSlot slot{};
+  if (!eth_rx_.pop(slot)) return 0U;
+  const size_t n = slot.len < max_len ? slot.len : max_len;
+  std::memcpy(out, slot.data, n);
+  return n;
+}
+
+}  // namespace twai_bridge

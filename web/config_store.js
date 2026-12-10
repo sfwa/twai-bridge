@@ -5,7 +5,7 @@ export const CONFIG_STORAGE_KEY = 'twai_bridge_config_v1';
 
 const VALID_TABS = new Set(['monitor', 'nodes', 'bridge', 'logs', 'firmware', 'injector', 'capture', 'plotter']);
 const VALID_BRIDGE_MODES = new Set(['allocator', 'static', 'dynamic']);
-const VALID_BITRATES = new Set([1000000, 500000, 250000, 125000]);
+const VALID_BITRATES = new Set([0, 1000000, 500000, 250000, 125000]);
 
 function clampInt(val, min, max, fallback) {
   const n = Number(val);
@@ -40,8 +40,14 @@ export function normalizeConfig(raw) {
   const rep = cap.replay && typeof cap.replay === 'object' ? cap.replay : {};
   const plot = ui.plotter && typeof ui.plotter === 'object' ? ui.plotter : {};
 
+  const nodeMode = VALID_BRIDGE_MODES.has(br.node_mode) ? br.node_mode : 'allocator';
   const bitrateNum = Number(br.can_bitrate);
-  const canBitrate = VALID_BITRATES.has(bitrateNum) ? bitrateNum : 1000000;
+  let canBitrate = VALID_BITRATES.has(bitrateNum) ? bitrateNum : 1000000;
+  if (nodeMode === 'allocator' && canBitrate === 0) {
+    canBitrate = 1000000;
+  }
+  const wifiSsid = typeof br.wifi_ssid === 'string' ? br.wifi_ssid.slice(0, 32) : '';
+  const wifiPassword = typeof br.wifi_password === 'string' ? br.wifi_password.slice(0, 63) : '';
 
   const charts = Array.isArray(plot.charts)
     ? plot.charts.map((c, idx) => ({
@@ -79,12 +85,14 @@ export function normalizeConfig(raw) {
       localNodeId: clampInt(conn.localNodeId, 0, 127, 127),
     },
     bridge: {
-      node_mode: VALID_BRIDGE_MODES.has(br.node_mode) ? br.node_mode : 'allocator',
+      node_mode: nodeMode,
       static_node_id: clampInt(br.static_node_id, 1, 127, 127),
       preferred_node_id: clampInt(br.preferred_node_id, 0, 125, 0),
       allocator_min_id: clampInt(br.allocator_min_id, 1, 125, 1),
       allocator_max_id: clampInt(br.allocator_max_id, 1, 125, 125),
       can_bitrate: canBitrate,
+      wifi_ssid: wifiSsid,
+      wifi_password: wifiPassword,
     },
     ui: {
       activeTab: VALID_TABS.has(ui.activeTab) ? ui.activeTab : 'monitor',

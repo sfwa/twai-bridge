@@ -1,0 +1,69 @@
+// Bare-metal lwIP 2.2.0 configuration for SFWA TWAI-Bridge on ESP32-C3:
+//   - NO_SYS=1 (raw callback API, zero OS/FreeRTOS, deterministic memory)
+//   - IPv4 + ARP + ICMP + IGMP (DroneCAN 239.65.82.0 multicast) + UDP + TCP
+//   - Tuned for ESP32-C3 304 KiB DRAM budget (~45 KiB total lwIP footprint)
+#ifndef TWAI_LWIPOPTS_H
+#define TWAI_LWIPOPTS_H
+
+#define NO_SYS 1
+#define SYS_LIGHTWEIGHT_PROT 0
+#define LWIP_NETCONN 0
+#define LWIP_SOCKET 0
+#define LWIP_NETIF_API 0
+#define LWIP_CALLBACK_API 1
+
+// Protocol selection
+#define LWIP_IPV4 1
+#define LWIP_IPV6 0
+#define LWIP_ARP 1
+#define LWIP_ETHERNET 1
+#define LWIP_ICMP 1
+#define LWIP_IGMP 1
+#define LWIP_UDP 1
+#define LWIP_TCP 1
+#define LWIP_RAW 0
+#define LWIP_DHCP 0
+#define LWIP_AUTOIP 0
+#define LWIP_DNS 0
+#define LWIP_SNMP 0
+#define LWIP_PPP_SUPPORT 0
+
+#define LWIP_MULTICAST_TX_OPTIONS 1
+#define IP_SOF_BROADCAST 1
+#define IP_SOF_BROADCAST_RECV 1
+#define SO_REUSE 1
+#define LWIP_NETIF_HOSTNAME 0
+#define LWIP_NETIF_STATUS_CALLBACK 0
+#define LWIP_NETIF_LINK_CALLBACK 0
+#define LWIP_CHECKSUM_ON_COPY 1
+#define LWIP_STATS 0
+#define LWIP_DEBUG 0
+#define LWIP_PROVIDE_ERRNO 1
+
+// Memory sizing (static pools, zero heap outside lwIP's fixed mem_ram arena)
+#define MEM_ALIGNMENT 4
+#define MEM_SIZE (20 * 1024)
+#define MEMP_NUM_PBUF 16
+#define MEMP_NUM_UDP_PCB 6
+#define MEMP_NUM_TCP_PCB 6
+#define MEMP_NUM_TCP_PCB_LISTEN 2
+#define MEMP_NUM_TCP_SEG 16
+#define MEMP_NUM_IGMP_GROUP 4
+#define MEMP_NUM_SYS_TIMEOUT 10
+#define ARP_TABLE_SIZE 8
+
+#define PBUF_POOL_SIZE 14
+#define PBUF_POOL_BUFSIZE 1536
+
+// TCP tuning for fast zero-copy flash streaming of 100 KiB gzipped Web GUI
+#define TCP_MSS 1460
+#define TCP_WND (4 * TCP_MSS)
+#define TCP_SND_BUF (4 * TCP_MSS)
+#define TCP_SND_QUEUELEN 16
+#define TCP_LISTEN_BACKLOG 1
+#define TCP_DEFAULT_LISTEN_BACKLOG 4
+
+// Avoid double-precision or stdio hooks in lwIP
+#define LWIP_NOASSERT 1
+
+#endif /* TWAI_LWIPOPTS_H */

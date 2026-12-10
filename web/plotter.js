@@ -280,7 +280,7 @@ export class PlotterManager {
       `  </div>` +
       `</div>` +
       `<div class="plot-legend" style="display:flex;gap:8px;flex-wrap:wrap"></div>` +
-      `<canvas class="plot-canvas" width="1200" height="340"></canvas>`;
+      `<canvas class="plot-canvas"></canvas>`;
 
     chart.el = card;
     chart.canvas = card.querySelector('.plot-canvas');
@@ -751,8 +751,19 @@ export class PlotterManager {
     const canvas = chart.canvas;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
-    const W = canvas.width;
-    const H = canvas.height;
+    const rect = typeof canvas.getBoundingClientRect === 'function' ? canvas.getBoundingClientRect() : null;
+    const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) ? Math.min(window.devicePixelRatio, 3) : 1;
+    const cssW = Math.max(240, Math.round((rect && rect.width) || canvas.clientWidth || 960));
+    const cssH = Math.max(180, Math.round((rect && rect.height) || canvas.clientHeight || 360));
+    const backingW = Math.round(cssW * dpr);
+    const backingH = Math.round(cssH * dpr);
+    if (canvas.width !== backingW || canvas.height !== backingH) {
+      canvas.width = backingW;
+      canvas.height = backingH;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const W = cssW;
+    const H = cssH;
     ctx.clearRect(0, 0, W, H);
 
     const style = getComputedStyle(document.documentElement);

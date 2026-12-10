@@ -1,0 +1,67 @@
+// Top-level lwIP NO_SYS networking stack binding WifiAp <-> lwIP netif,
+// DHCP server (10.65.82.128..192), HTTP/WebSocket server (10.65.82.1:80),
+// and DroneCAN Chapter 4.2 UDP multicast bridge (239.65.82.0:57732).
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+#include "dhcp_server.hpp"
+#include "http_ws_server.hpp"
+#include "lwip/netif.h"
+#include "lwip/udp.h"
+#include "udp_dronecan.hpp"
+#include "wifi_ap.hpp"
+
+namespace twai_bridge {
+
+class NetStack {
+ public:
+  struct Callbacks {
+    HttpWsServer::FormatStatusFn format_status = nullptr;
+    HttpWsServer::ApplyConfigFn apply_config = nullptr;
+    HttpWsServer::CanEnvelopeFn on_ws_can_envelope = nullptr;
+    UdpDroneCanBridge::RxUdpCanCb on_udp_can = nullptr;
+    void* ctx = nullptr;
+  };
+
+  bool init(WifiAp& ap, const uint8_t ap_ip[4], const uint8_t netmask[4],
+            uint8_t dhcp_start, uint8_t dhcp_end, uint8_t mcast_bus,
+            uint16_t udp_port, uint16_t http_port, const Callbacks& cb);
+
+  void poll(uint64_t now_us);
+
+  void broadcast_ws_text(const char* json, size_t len, int exclude_slot = -1) {
+    http_ws_.broadcast_ws_text(json, len, exclude_slot);
+  }
+  void broadcast_ws_binary(const uint8_t* env, size_t len,
+                           int exclude_slot = -1) {
+    http_ws_.broadcast_ws_binary(env, len, exclude_slot);
+  }
+  bool send_udp_dronecan(const uint8_t* udp_pkt, size_t udp_len) {
+    return udp_bridge_.send_udp_packet(udp_pkt, udp_len);
+  }
+
+  size_t ws_client_count() const { return http_ws_.ws_client_count(); }
+
+ private:
+  static err_t netif_init_cb(struct netif* nif);
+  static err_t netif_linkoutput_cb(struct netif* nif, struct pbuf* p);
+  static err_t netif_igmp_mac_filter(struct netif* nif,
+                                     const ip4_addr_t* group,
+                                     enum netif_mac_filter_action action);
+  static void on_dhcp_udp_recv(void* arg, struct udp_pcb* pcb, struct pbuf* p,
+                               const ip_addr_t* addr, u16_t port);
+
+  WifiAp* ap_ = nullptr;
+  struct netif netif_{};
+  struct udp_pcb* dhcp_pcb_ = nullptr;
+  DhcpServerCore dhcp_core_{};
+  HttpWsServer http_ws_{};
+  UdpDroneCanBridge udp_bridge_{};
+  uint64_t now_us_ = 0ULL;
+  uint8_t eth_scratch_[WifiAp::kMaxEthFrameBytes]{};
+  uint8_t dhcp_reply_buf_[360]{};
+};
+
+}  // namespace twai_bridge

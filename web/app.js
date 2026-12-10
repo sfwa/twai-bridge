@@ -29,7 +29,7 @@ import {
   bytesToUtf8,
   formatUptime,
 } from './protocol.js';
-import { BridgeTransport, defaultBridgeHost } from './transport.js';
+import { BridgeTransport, defaultBridgeHost, isHostedHttpsOrigin } from './transport.js';
 import {
   DroneCanWasm,
   TRANSFER_MESSAGE,
@@ -67,11 +67,16 @@ const BRIDGE_MODE_OPTIONS = [
   { value: 'dynamic', label: 'Dynamic Allocation Client' },
 ];
 
-const BRIDGE_BITRATE_OPTIONS = [
+const BRIDGE_BITRATE_OPTIONS_BASE = [
   { value: '1000000', label: '1000000 (1 Mbps)' },
   { value: '500000', label: '500000 (500 kbps)' },
   { value: '250000', label: '250000 (250 kbps)' },
   { value: '125000', label: '125000 (125 kbps)' },
+];
+
+const BRIDGE_BITRATE_OPTIONS_AUTO = [
+  { value: '0', label: 'Auto (autobaud)' },
+  ...BRIDGE_BITRATE_OPTIONS_BASE,
 ];
 
 const LOG_LEVEL_OPTIONS = [
@@ -516,19 +521,34 @@ async function boot() {
     },
   });
 
+  let cfgBitrateCombo;
+  const syncBitrateOptionsForRole = () => {
+    if (!cfgBitrateCombo) return;
+    if (cfgNodeModeCombo.getValue() === 'allocator' && cfgBitrateCombo.getValue() === '0') {
+      cfgBitrateCombo.setValue('1000000', { silent: true });
+    }
+    cfgBitrateCombo.refresh();
+  };
+
   const cfgNodeModeCombo = new SearchCombobox($('cfg-node-mode-combo'), {
     selectOnly: true,
     ariaLabel: 'Bridge DroneCAN role',
     initialValue: 'allocator',
     getOptions: () => BRIDGE_MODE_OPTIONS,
-    onChange: () => { preserveSavedBridgeForm = true; scheduleConfigSave(); },
+    onChange: () => {
+      preserveSavedBridgeForm = true;
+      syncBitrateOptionsForRole();
+      scheduleConfigSave();
+    },
   });
 
-  const cfgBitrateCombo = new SearchCombobox($('cfg-bitrate-combo'), {
+  cfgBitrateCombo = new SearchCombobox($('cfg-bitrate-combo'), {
     selectOnly: true,
     ariaLabel: 'TWAI bitrate',
     initialValue: '1000000',
-    getOptions: () => BRIDGE_BITRATE_OPTIONS,
+    getOptions: () => (cfgNodeModeCombo.getValue() === 'allocator'
+      ? BRIDGE_BITRATE_OPTIONS_BASE
+      : BRIDGE_BITRATE_OPTIONS_AUTO),
     onChange: () => { preserveSavedBridgeForm = true; scheduleConfigSave(); },
   });
 
@@ -831,6 +851,7 @@ async function boot() {
       disconnected: ['disconnected', 'pill-skip'],
       connecting: ['connecting…', 'pill-warn'],
       connected: [`ws://${host}`, 'pill-pass'],
+      serial: ['usb serial', 'pill-pass'],
       demo: ['demo bus', 'pill-accent'],
       offline: ['offline', 'pill-info'],
     };
@@ -845,13 +866,28 @@ async function boot() {
     if (st.udp_mcast) $('meta-udp').textContent = st.udp_mcast;
     $('meta-mode').textContent = `${st.node_mode || 'allocator'} (#${st.node_id ?? '?'})`;
     if (st.hardware) $('bridge-hw-pill').textContent = st.hardware;
+    if (st.ip && $('bridge-ap-ip')) $('bridge-ap-ip').textContent = `${st.ip}:80`;
+    if (st.dhcp_range && $('bridge-dhcp-pool')) $('bridge-dhcp-pool').textContent = st.dhcp_range;
+    if ($('bridge-active-baud')) {
+      const act = st.can_bitrate_active ?? st.can_bitrate;
+      if (Number(st.can_bitrate) === 0) {
+        $('bridge-active-baud').textContent = act ? `auto (${act} bit/s)` : 'auto (scanning…)';
+      } else if (act) {
+        $('bridge-active-baud').textContent = `${act} bit/s`;
+      }
+    }
     if (!preserveSavedBridgeForm) {
       if (st.node_mode) cfgNodeModeCombo.setValue(st.node_mode, { silent: true });
       if (st.static_node_id !== undefined) $('cfg-static-id').value = st.static_node_id;
       if (st.preferred_node_id !== undefined) $('cfg-pref-id').value = st.preferred_node_id;
       if (st.allocator_min_id !== undefined) $('cfg-alloc-min').value = st.allocator_min_id;
       if (st.allocator_max_id !== undefined) $('cfg-alloc-max').value = st.allocator_max_id;
-      if (st.can_bitrate !== undefined) cfgBitrateCombo.setValue(String(st.can_bitrate), { silent: true });
+      if (st.can_bitrate !== undefined) {
+        cfgBitrateCombo.setValue(String(st.can_bitrate), { silent: true });
+        syncBitrateOptionsForRole();
+      }
+      if (typeof st.wifi_ssid === 'string' && $('cfg-wifi-ssid')) $('cfg-wifi-ssid').value = st.wifi_ssid;
+      if (typeof st.wifi_password === 'string' && $('cfg-wifi-pass')) $('cfg-wifi-pass').value = st.wifi_password;
     }
     if (Array.isArray(st.allocations)) {
       for (const a of st.allocations) {
@@ -1672,7 +1708,9 @@ async function boot() {
         preferred_node_id: Number($('cfg-pref-id').value) || 0,
         allocator_min_id: Number($('cfg-alloc-min').value) || 1,
         allocator_max_id: Number($('cfg-alloc-max').value) || 125,
-        can_bitrate: Number(cfgBitrateCombo.getValue()) || 1000000,
+        can_bitrate: Number(cfgBitrateCombo.getValue()),
+        wifi_ssid: $('cfg-wifi-ssid') ? $('cfg-wifi-ssid').value.trim() : '',
+        wifi_password: $('cfg-wifi-pass') ? $('cfg-wifi-pass').value : '',
       },
       ui: {
         activeTab: state.activeTab,
@@ -1810,6 +1848,9 @@ async function boot() {
       $('cfg-alloc-min').value = String(cfg.bridge.allocator_min_id);
       $('cfg-alloc-max').value = String(cfg.bridge.allocator_max_id);
       cfgBitrateCombo.setValue(String(cfg.bridge.can_bitrate), { silent: true });
+      syncBitrateOptionsForRole();
+      if ($('cfg-wifi-ssid')) $('cfg-wifi-ssid').value = cfg.bridge.wifi_ssid || '';
+      if ($('cfg-wifi-pass')) $('cfg-wifi-pass').value = cfg.bridge.wifi_password || '';
       $('meta-mode').textContent = `${cfg.bridge.node_mode} (#${cfg.bridge.static_node_id})`;
 
       // Monitor
@@ -1945,6 +1986,9 @@ async function boot() {
     scheduleConfigSave();
     transport.connectWebSocket($('bridge-host').value);
   });
+  $('btn-serial').addEventListener('click', () => {
+    transport.connectWebSerial();
+  });
   $('btn-demo').addEventListener('click', () => {
     transport.startDemo();
     toast('Demo DroneCAN bus running in WASM (nodes #18, #42, #51)', 'ok');
@@ -1983,7 +2027,10 @@ async function boot() {
     window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => plotter.drawAll());
   }
   window.addEventListener('resize', () => {
-    if (state.activeTab === 'plotter') plotter.syncLayout();
+    if (state.activeTab === 'plotter') {
+      plotter.syncLayout();
+      plotter.drawAll();
+    }
   });
 
   // Tabs
@@ -2135,22 +2182,47 @@ async function boot() {
   });
 
   // Bridge controls
-  ['cfg-static-id', 'cfg-pref-id', 'cfg-alloc-min', 'cfg-alloc-max'].forEach((id) => {
-    $(id).addEventListener('change', () => { preserveSavedBridgeForm = true; scheduleConfigSave(); });
+  ['cfg-static-id', 'cfg-pref-id', 'cfg-alloc-min', 'cfg-alloc-max', 'cfg-wifi-ssid', 'cfg-wifi-pass'].forEach((id) => {
+    const el = $(id);
+    if (el) el.addEventListener('change', () => { preserveSavedBridgeForm = true; scheduleConfigSave(); });
   });
+  const passToggle = $('btn-wifi-pass-toggle');
+  if (passToggle) {
+    passToggle.addEventListener('click', () => {
+      const inp = $('cfg-wifi-pass');
+      const nextType = inp.type === 'password' ? 'text' : 'password';
+      inp.type = nextType;
+      passToggle.textContent = nextType === 'text' ? 'Hide' : 'Show';
+    });
+  }
   $('btn-apply-cfg').addEventListener('click', () => {
+    const mode = cfgNodeModeCombo.getValue() || 'allocator';
+    let bitrate = Number(cfgBitrateCombo.getValue());
+    if (!Number.isFinite(bitrate) || (mode === 'allocator' && bitrate === 0)) {
+      bitrate = 1000000;
+      cfgBitrateCombo.setValue('1000000', { silent: true });
+    }
+    const wifiSsid = $('cfg-wifi-ssid') ? $('cfg-wifi-ssid').value.trim() : '';
+    const wifiPass = $('cfg-wifi-pass') ? $('cfg-wifi-pass').value : '';
+    if (wifiPass.length > 0 && (wifiPass.length < 8 || wifiPass.length > 63)) {
+      toast('Wi-Fi AP password must be 8–63 characters (or blank for open AP)', 'err');
+      return;
+    }
     const cfg = {
       type: 'set_config',
-      node_mode: cfgNodeModeCombo.getValue() || 'allocator',
+      node_mode: mode,
       static_node_id: Number($('cfg-static-id').value) || 127,
       preferred_node_id: Number($('cfg-pref-id').value) || 0,
       allocator_min_id: Number($('cfg-alloc-min').value) || 1,
       allocator_max_id: Number($('cfg-alloc-max').value) || 125,
-      can_bitrate: Number(cfgBitrateCombo.getValue()) || 1000000,
+      can_bitrate: bitrate,
+      wifi_ssid: wifiSsid,
+      wifi_password: wifiPass,
     };
+    preserveSavedBridgeForm = true;
     persistConfigNow();
     const sent = transport.sendControl(cfg);
-    toast(sent ? `Applied bridge config (${cfg.node_mode})` : 'Saved bridge config to localStorage (connect to apply to hardware)', sent ? 'ok' : 'info');
+    toast(sent ? `Applied bridge config (${cfg.node_mode}, ${bitrate === 0 ? 'auto baud' : bitrate + ' bit/s'})` : 'Saved bridge config to localStorage (connect via Wi-Fi or USB Serial to apply)', sent ? 'ok' : 'info');
   });
 
   // Log Messages controls
@@ -2464,7 +2536,7 @@ async function boot() {
   const params = new URLSearchParams(window.location.search);
   if (params.get('demo') === '1') {
     transport.startDemo();
-  } else if (/^https?:$/.test(window.location.protocol)) {
+  } else if (window.location.protocol === 'http:' && !isHostedHttpsOrigin()) {
     transport.connectWebSocket($('bridge-host').value || defaultBridgeHost());
   }
 
