@@ -874,11 +874,11 @@ int main() {
 
     // 9) H12 & NET-4: Stalled WS client stops ACKing -> per-slot cap prevents
     //    TCP_SND_QUEUELEN starvation so HTTP /api/status stays responsive and
-    //    stalled WS slot is aborted cleanly after 5 s with zero ASan issues!
+    //    stalled WS slot is aborted cleanly after ~8 s with zero ASan issues!
     uint8_t burst_env[32]{};
     burst_env[0] = 0x35U;
     burst_env[1] = 0x29U;
-    for (int i = 0; i < 160; i++) {
+    for (int i = 0; i < 300; i++) {
       burst_env[4] = static_cast<uint8_t>(i);
       net.broadcast_ws_binary(burst_env, sizeof(burst_env));
     }
@@ -889,9 +889,9 @@ int main() {
     assert(r_during_stall.find("{\"type\":\"status\",\"ok\":true}") !=
            std::string::npos);
 
-    // Advance virtual clock in 250 ms lwIP timer steps (> 6 s total) without
+    // Advance virtual clock in 250 ms lwIP timer steps (> 10 s total) without
     // ACKing client #1 -> stall detector aborts it via tcp_abort (ERR_ABRT)!
-    for (int i = 0; i < 40 && net.ws_client_count() > 0U; i++) {
+    for (int i = 0; i < 56 && net.ws_client_count() > 0U; i++) {
       g_test_now_us += 250000ULL;
       net.poll(g_test_now_us);
       sta.poll(g_test_now_us);
@@ -948,6 +948,209 @@ int main() {
     }
     assert(net.ws_client_count() <= HttpWsServer::kMaxConns);
     std::printf("  PASS  10 rapid unclosed WS reloads reclaimed cleanly with zero RSTs\n");
+
+    // 11) WS binary batch coalescing: push 30 CAN envelopes in a single tight
+    //     burst and verify all 30 RFC 6455 binary frames arrive intact in <= 2
+    //     coalesced TCP segments (instead of 30 separate 26-byte MPDUs).
+    {
+      // Let previous unclosed reload sockets time out cleanly first.
+      for (int i = 0; i < 60 && net.ws_client_count() > 0U; i++) {
+        g_test_now_us += 250000ULL;
+        net.poll(g_test_now_us);
+        sta.poll(g_test_now_us);
+      }
+      while (sta.recv_eth(rx, sizeof(rx)) > 0U) {
+      }
+
+      const uint16_t bport = 45200U;
+      uint32_t bs = 0x50000001U;
+      auto syn_b = build_eth_ipv4_tcp(ap_mac, sta_mac, offered_ip, board::kApIp,
+                                      bport, 80U, bs, 0U, 0x02U, 16384U,
+                                      nullptr, 0U, 1460U);
+      assert(sta.send_eth(syn_b.data(), syn_b.size()));
+      const size_t sn = wait_tcp(rx, bport);
+      assert(sn >= 54U);
+      const uint8_t* t = rx + 34U;
+      uint32_t ba = ((static_cast<uint32_t>(t[4]) << 24) |
+                     (static_cast<uint32_t>(t[5]) << 16) |
+                     (static_cast<uint32_t>(t[6]) << 8) | t[7]) + 1U;
+      bs++;
+      auto wreq = build_eth_ipv4_tcp(
+          ap_mac, sta_mac, offered_ip, board::kApIp, bport, 80U, bs, ba, 0x18U,
+          16384U, reinterpret_cast<const uint8_t*>(ws_req), std::strlen(ws_req));
+      bs += static_cast<uint32_t>(std::strlen(ws_req));
+      assert(sta.send_eth(wreq.data(), wreq.size()));
+
+      auto drain_b = [&](std::vector<uint8_t>& out, size_t min_bytes,
+                         size_t& seg_count) {
+        for (int iter = 0; iter < 60; iter++) {
+          pump(1);
+          bool ack = false;
+          while (true) {
+            const size_t n = sta.recv_eth(rx, sizeof(rx));
+            if (n == 0U) break;
+            if (n < 54U || rx[12] != 0x08U || rx[13] != 0x00U || rx[23] != 6U) {
+              continue;
+            }
+            const uint8_t* tcp = rx + 34U;
+            const uint16_t dp = static_cast<uint16_t>(
+                (static_cast<uint16_t>(tcp[2]) << 8) | tcp[3]);
+            if (dp != bport) continue;
+            const uint16_t ip_tot = static_cast<uint16_t>(
+                (static_cast<uint16_t>(rx[16]) << 8) | rx[17]);
+            const size_t thlen =
+                static_cast<size_t>((tcp[12] >> 4) & 0x0FU) * 4U;
+            const size_t dlen = (ip_tot > 20U + thlen)
+                                    ? static_cast<size_t>(ip_tot - 20U - thlen)
+                                    : 0U;
+            const uint32_t seg_seq = (static_cast<uint32_t>(tcp[4]) << 24) |
+                                     (static_cast<uint32_t>(tcp[5]) << 16) |
+                                     (static_cast<uint32_t>(tcp[6]) << 8) |
+                                     tcp[7];
+            if (dlen > 0U && seg_seq == ba) {
+              out.insert(out.end(), tcp + thlen, tcp + thlen + dlen);
+              ba += static_cast<uint32_t>(dlen);
+              seg_count++;
+              ack = true;
+            }
+          }
+          if (ack) {
+            auto ack_pkt = build_eth_ipv4_tcp(ap_mac, sta_mac, offered_ip,
+                                              board::kApIp, bport, 80U, bs, ba,
+                                              0x10U, 16384U, nullptr, 0U);
+            assert(sta.send_eth(ack_pkt.data(), ack_pkt.size()));
+          }
+          if (out.size() >= min_bytes) break;
+        }
+      };
+
+      std::vector<uint8_t> init_stream;
+      size_t init_segs = 0U;
+      drain_b(init_stream, 150U, init_segs);
+      assert(net.ws_client_count() == 1U);
+
+      // Push 30 x 24-byte envelopes (each WS frame = 26 B, total = 780 B < 1200 B).
+      constexpr size_t kNumBurst = 30U;
+      constexpr size_t kEnvLen = 24U;
+      uint8_t env[kEnvLen]{};
+      env[0] = 0x35U;
+      env[1] = 0x29U;
+      for (size_t i = 0; i < kNumBurst; i++) {
+        env[4] = static_cast<uint8_t>(i);
+        net.broadcast_ws_binary(env, kEnvLen);
+      }
+
+      std::vector<uint8_t> batch_bytes;
+      size_t batch_segs = 0U;
+      drain_b(batch_bytes, kNumBurst * (kEnvLen + 2U), batch_segs);
+      assert(batch_bytes.size() == kNumBurst * (kEnvLen + 2U));
+      assert(batch_segs <= 2U);  // Coalesced into 1 segment (780 B)!
+      for (size_t i = 0; i < kNumBurst; i++) {
+        const size_t off = i * (kEnvLen + 2U);
+        assert(batch_bytes[off] == 0x82U);
+        assert(batch_bytes[off + 1U] == kEnvLen);
+        assert(batch_bytes[off + 2U] == 0x35U &&
+               batch_bytes[off + 3U] == 0x29U);
+        assert(batch_bytes[off + 6U] == static_cast<uint8_t>(i));
+      }
+      std::printf("  PASS  WS binary coalescing: %zu CAN frames delivered intact in %zu TCP segment(s)\n",
+                  kNumBurst, batch_segs);
+    }
+
+    // 12) IGMPv2/v3 snooping gates DroneCAN UDP multicast (239.65.82.0:57732):
+    //     zero Wi-Fi multicast until a station joins, delivered once joined,
+    //     and stopped cleanly after IGMP Leave + grace window.
+    {
+      while (sta.recv_eth(rx, sizeof(rx)) > 0U) {
+      }
+      const uint8_t dummy_udp[20] = {0x01U, 0x02U, 0x03U, 0x04U};
+      assert(!net.has_mcast_subscriber());
+      assert(!net.send_udp_dronecan(dummy_udp, sizeof(dummy_udp)));
+
+      // Send IGMPv3 Membership Report (type 0x22) joining 239.65.82.0 (TO_EX, 0 srcs).
+      const uint8_t mcast_v3_mac[6] = {0x01U, 0x00U, 0x5EU, 0x00U, 0x00U, 0x16U};
+      std::vector<uint8_t> igmp_join(14U + 20U + 16U, 0U);
+      std::memcpy(igmp_join.data(), mcast_v3_mac, 6U);
+      std::memcpy(igmp_join.data() + 6U, sta_mac, 6U);
+      igmp_join[12] = 0x08U;
+      igmp_join[13] = 0x00U;
+      uint8_t* jip = igmp_join.data() + 14U;
+      jip[0] = 0x45U;
+      jip[3] = 36U;
+      jip[8] = 1U;
+      jip[9] = 2U;  // IGMP
+      std::memcpy(jip + 12U, offered_ip, 4U);
+      jip[16] = 224U;
+      jip[17] = 0U;
+      jip[18] = 0U;
+      jip[19] = 22U;
+      const uint16_t jip_cs = inet_checksum(jip, 20U);
+      jip[10] = static_cast<uint8_t>((jip_cs >> 8) & 0xFFU);
+      jip[11] = static_cast<uint8_t>(jip_cs & 0xFFU);
+      uint8_t* ig = jip + 20U;
+      ig[0] = 0x22U;  // IGMPv3 Membership Report
+      ig[7] = 1U;     // 1 group record
+      ig[8] = 4U;     // CHANGE_TO_EXCLUDE_MODE (join any-source)
+      ig[12] = 239U;
+      ig[13] = 65U;
+      ig[14] = 82U;
+      ig[15] = 0U;
+      const uint16_t ig_cs = inet_checksum(ig, 16U);
+      ig[2] = static_cast<uint8_t>((ig_cs >> 8) & 0xFFU);
+      ig[3] = static_cast<uint8_t>(ig_cs & 0xFFU);
+      assert(sta.send_eth(igmp_join.data(), igmp_join.size()));
+      pump(4);
+
+      assert(net.has_mcast_subscriber());
+      assert(net.send_udp_dronecan(dummy_udp, sizeof(dummy_udp)));
+      const size_t mcast_n = wait_eth(rx, 0x0800U, 17U);
+      assert(mcast_n >= 14U + 20U + 8U + sizeof(dummy_udp));
+      assert(rx[14U + 16U] == 239U && rx[14U + 17U] == 65U &&
+             rx[14U + 18U] == 82U && rx[14U + 19U] == 0U);
+
+      // Send IGMPv2 Leave Group (type 0x17) for 239.65.82.0 -> AP queries &
+      // expires subscription after 2 s grace window with no re-join.
+      const uint8_t mcast_rtr_mac[6] = {0x01U, 0x00U, 0x5EU, 0x00U, 0x00U, 0x02U};
+      std::vector<uint8_t> igmp_leave(14U + 20U + 8U, 0U);
+      std::memcpy(igmp_leave.data(), mcast_rtr_mac, 6U);
+      std::memcpy(igmp_leave.data() + 6U, sta_mac, 6U);
+      igmp_leave[12] = 0x08U;
+      igmp_leave[13] = 0x00U;
+      uint8_t* lip = igmp_leave.data() + 14U;
+      lip[0] = 0x45U;
+      lip[3] = 28U;
+      lip[8] = 1U;
+      lip[9] = 2U;
+      std::memcpy(lip + 12U, offered_ip, 4U);
+      lip[16] = 224U;
+      lip[17] = 0U;
+      lip[18] = 0U;
+      lip[19] = 2U;
+      const uint16_t lip_cs = inet_checksum(lip, 20U);
+      lip[10] = static_cast<uint8_t>((lip_cs >> 8) & 0xFFU);
+      lip[11] = static_cast<uint8_t>(lip_cs & 0xFFU);
+      uint8_t* lg = lip + 20U;
+      lg[0] = 0x17U;  // IGMPv2 Leave Group
+      lg[4] = 239U;
+      lg[5] = 65U;
+      lg[6] = 82U;
+      lg[7] = 0U;
+      const uint16_t lg_cs = inet_checksum(lg, 8U);
+      lg[2] = static_cast<uint8_t>((lg_cs >> 8) & 0xFFU);
+      lg[3] = static_cast<uint8_t>(lg_cs & 0xFFU);
+      assert(sta.send_eth(igmp_leave.data(), igmp_leave.size()));
+      const size_t q_n = wait_eth(rx, 0x0800U, 2U);
+      assert(q_n >= 46U && rx[14U + 24U] == 0x11U);  // IGMPv2 General Query
+
+      for (int i = 0; i < 12; i++) {
+        g_test_now_us += 250000ULL;
+        net.poll(g_test_now_us);
+        sta.poll(g_test_now_us);
+      }
+      assert(!net.has_mcast_subscriber());
+      assert(!net.send_udp_dronecan(dummy_udp, sizeof(dummy_udp)));
+      std::printf("  PASS  IGMPv2/v3 snooping gates DroneCAN UDP multicast cleanly\n");
+    }
   }
 
   std::printf("All end-to-end lwIP DHCP/ARP/ICMP/HTTP/WS integration tests passed!\n");

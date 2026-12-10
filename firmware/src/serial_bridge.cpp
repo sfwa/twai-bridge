@@ -46,6 +46,8 @@ bool SerialBridge::enqueue_framed(uint8_t frame_type, const uint8_t* payload,
                                   size_t len) {
   if (port_ == nullptr || (payload == nullptr && len > 0U)) return false;
   flush_tx();
+  // Fast-path drop before COBS encoding if USB host isn't draining TX ring.
+  if ((kTxRingBytes - tx_count_) < (len + 3U)) return false;
   const size_t n = wire::pack_serial_frame(frame_type, payload, len,
                                            tx_scratch_, sizeof(tx_scratch_));
   if (n == 0U || (kTxRingBytes - tx_count_) < n) return false;

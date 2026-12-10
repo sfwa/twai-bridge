@@ -23,7 +23,7 @@ namespace twai_bridge {
 
 class CanBridgeQueue final : public mucore::hal::CanBus {
  public:
-  static constexpr size_t kRxRingDepth = 64U;
+  static constexpr size_t kRxRingDepth = 128U;
   static constexpr size_t kTxRingDepth = 64U;
 
   using WakeFn = void (*)();

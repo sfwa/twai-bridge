@@ -21,7 +21,11 @@ class HttpWsServer {
   static constexpr size_t kMaxConns = 8U;
   // Cap per-WS-client queued bytes for live CAN broadcasts so a stalled client
   // never exhausts lwIP's global TCP segment pool (H12 / NET-5).
-  static constexpr u16_t kWsMaxBufferedBytes = 3072U;
+  static constexpr u16_t kWsMaxBufferedBytes = 5840U;
+  // Coalesce multiple 24..32 B binary CAN WS frames into single TCP segments
+  // (up to ~40 frames per 802.11 MPDU) so 600+ FPS buses use <5% Wi-Fi airtime.
+  static constexpr size_t kWsBatchMaxBytes = 1400U;
+  static constexpr uint64_t kWsBatchFlushUs = 16000ULL;  // 16 ms max latency (60 Hz UI)
 
   using FormatStatusFn = size_t (*)(char* out, size_t cap, void* ctx);
   using ApplyConfigFn = bool (*)(const char* json, size_t len, void* ctx);
@@ -40,7 +44,8 @@ class HttpWsServer {
 
   void broadcast_ws_text(const char* json, size_t len, int exclude_slot = -1);
   void broadcast_ws_binary(const uint8_t* env, size_t len,
-                           int exclude_slot = -1);
+                           int exclude_slot = -1, uint64_t now_us = 0ULL);
+  void flush_ws_batches(uint64_t now_us, bool force = false);
 
   size_t ws_client_count() const;
   uint32_t http_req_count() const { return http_req_count_; }
@@ -68,6 +73,10 @@ class HttpWsServer {
     uint8_t idle_ticks = 0U;
     uint8_t ws_stall_ticks = 0U;
     bool ws_ping_sent = false;
+    uint8_t ws_batch_buf[kWsBatchMaxBytes]{};
+    uint16_t ws_batch_len = 0U;
+    uint16_t ws_batch_frames = 0U;
+    uint64_t ws_batch_first_us = 0ULL;
   };
 
   static err_t on_accept(void* arg, struct tcp_pcb* newpcb, err_t err);
@@ -87,6 +96,7 @@ class HttpWsServer {
                           bool head_only = false);
   bool send_ws_frame(ConnSlot& slot, uint8_t opcode, const uint8_t* payload,
                      size_t len, bool is_live_stream = false);
+  bool flush_ws_batch(ConnSlot& slot);
 
   struct tcp_pcb* listen_pcb_ = nullptr;
   uint8_t ap_ip_[4]{10, 65, 82, 1};

@@ -278,6 +278,7 @@ void on_serial_can_envelope(const uint8_t* env, size_t len, void*) {
 
 void on_udp_can_rx(const mucore::hal::CanFrame& frame_in,
                    const uint8_t* raw_udp, size_t raw_len, void*) {
+  g_net.note_mcast_subscriber();
   mucore::hal::CanFrame frame = frame_in;
   frame.ts_us = mucore::platform::time_us();
 
@@ -337,9 +338,12 @@ void net_and_serial_task() {
     mucore::platform::watchdog_kick();
   }
 
+  // Service Wi-Fi RX/TX before CAN fanout so TCP ACKs never sit behind bursts.
+  g_net.poll(now);
+
   // Drain CAN frames received by `can_task` inside this single-owner context.
   mucore::hal::CanFrame f{};
-  for (int i = 0; i < 32; i++) {
+  for (int i = 0; i < 64; i++) {
     if (!g_can_queue.receive(f)) break;
     g_stats.rx_frames++;
     const uint64_t ts = f.ts_us != 0ULL ? f.ts_us : now;

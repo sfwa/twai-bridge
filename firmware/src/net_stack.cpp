@@ -160,10 +160,135 @@ bool NetStack::init(WifiAp& ap, const uint8_t ap_ip[4],
   if (!http_ws_.start(http_port, ap_ip, hcb)) return false;
 
   // DroneCAN Chapter 4.2 UDP multicast bridge on 239.65.82.<bus>:57732.
+  mcast_group_ip_[0] = 239U;
+  mcast_group_ip_[1] = 65U;
+  mcast_group_ip_[2] = 82U;
+  mcast_group_ip_[3] = mcast_bus;
+  mcast_sub_until_us_ = 0ULL;
+  last_igmp_query_us_ = 0ULL;
   if (!udp_bridge_.start(&netif_, mcast_bus, udp_port, cb.on_udp_can, cb.ctx)) {
     return false;
   }
   return true;
+}
+
+bool NetStack::send_udp_dronecan(const uint8_t* udp_pkt, size_t udp_len) {
+  // Only encrypt and transmit 239.65.82.<bus> UDP multicast over Wi-Fi when at
+  // least one associated station has joined the group via IGMP (or transmitted
+  // on UDP 57732), preventing 600+ FPS multicast from saturating the AP radio
+  // when only browser WebSocket clients are attached.
+  if (!has_mcast_subscriber()) return false;
+  return udp_bridge_.send_udp_packet(udp_pkt, udp_len);
+}
+
+void NetStack::snoop_igmp(const uint8_t* eth, size_t len, uint64_t now_us) {
+  // Ethernet(14) + IPv4(>=20) + IGMP(>=8) = 42 bytes minimum.
+  if (eth == nullptr || len < 42U) return;
+  if (eth[12] != 0x08U || eth[13] != 0x00U) return;  // IPv4 only
+  const uint8_t* ip = eth + 14U;
+  if ((ip[0] >> 4) != 4U) return;
+  const size_t ihl = static_cast<size_t>(ip[0] & 0x0FU) * 4U;
+  if (ihl < 20U || 14U + ihl + 8U > len) return;
+  if (ip[9] != 2U) return;  // IGMP (IP protocol 2)
+
+  const uint8_t* igmp = ip + ihl;
+  const size_t igmp_len = len - 14U - ihl;
+  const uint8_t type = igmp[0];
+
+  if (type == 0x12U || type == 0x16U) {  // IGMPv1 / IGMPv2 Membership Report
+    if (igmp_len >= 8U && std::memcmp(igmp + 4U, mcast_group_ip_, 4U) == 0) {
+      mcast_sub_until_us_ = now_us + kMcastSubLeaseUs;
+    }
+  } else if (type == 0x17U) {  // IGMPv2 Leave Group
+    if (igmp_len >= 8U && std::memcmp(igmp + 4U, mcast_group_ip_, 4U) == 0) {
+      if (mcast_sub_until_us_ > now_us + 2000000ULL) {
+        mcast_sub_until_us_ = now_us + 2000000ULL;
+      }
+      send_igmp_general_query();
+    }
+  } else if (type == 0x22U && igmp_len >= 8U) {  // IGMPv3 Membership Report
+    const uint16_t num_recs =
+        static_cast<uint16_t>((static_cast<uint16_t>(igmp[6]) << 8) | igmp[7]);
+    size_t pos = 8U;
+    for (uint16_t r = 0; r < num_recs && pos + 8U <= igmp_len; r++) {
+      const uint8_t rec_type = igmp[pos];
+      const uint8_t aux_words = igmp[pos + 1U];
+      const uint16_t num_srcs = static_cast<uint16_t>(
+          (static_cast<uint16_t>(igmp[pos + 2U]) << 8) | igmp[pos + 3U]);
+      const uint8_t* grp = igmp + pos + 4U;
+      const size_t rec_bytes =
+          8U + static_cast<size_t>(num_srcs) * 4U +
+          static_cast<size_t>(aux_words) * 4U;
+      if (pos + rec_bytes > igmp_len) break;
+      if (std::memcmp(grp, mcast_group_ip_, 4U) == 0) {
+        if (rec_type == 2U /* IS_EX */ || rec_type == 4U /* TO_EX */ ||
+            rec_type == 5U /* ALLOW */ ||
+            ((rec_type == 1U /* IS_IN */ || rec_type == 3U /* TO_IN */) &&
+             num_srcs > 0U)) {
+          mcast_sub_until_us_ = now_us + kMcastSubLeaseUs;
+        } else if (rec_type == 3U /* TO_IN */ && num_srcs == 0U) {
+          if (mcast_sub_until_us_ > now_us + 2000000ULL) {
+            mcast_sub_until_us_ = now_us + 2000000ULL;
+          }
+          send_igmp_general_query();
+        }
+      }
+      pos += rec_bytes;
+    }
+  }
+}
+
+void NetStack::send_igmp_general_query() {
+  if (ap_ == nullptr || ap_->authorized_client_count() == 0U) return;
+  // Build Ethernet(14) + IPv4(24, w/ Router Alert opt) + IGMPv2 Query(8) = 46 B
+  uint8_t frame[46]{};
+  // Multicast MAC for 224.0.0.1 -> 01:00:5E:00:00:01
+  frame[0] = 0x01U;
+  frame[1] = 0x00U;
+  frame[2] = 0x5EU;
+  frame[3] = 0x00U;
+  frame[4] = 0x00U;
+  frame[5] = 0x01U;
+  std::memcpy(frame + 6U, ap_->mac_addr(), 6U);
+  frame[12] = 0x08U;
+  frame[13] = 0x00U;
+
+  uint8_t* ip = frame + 14U;
+  ip[0] = 0x46U;  // IPv4, IHL=6 (24 B with Router Alert)
+  ip[2] = 0x00U;
+  ip[3] = 32U;    // Total length = 24 + 8
+  ip[8] = 1U;     // TTL = 1
+  ip[9] = 2U;     // IGMP
+  const uint32_t src_addr = ip4_addr_get_u32(netif_ip4_addr(&netif_));
+  std::memcpy(ip + 12U, &src_addr, 4U);
+  ip[16] = 224U;
+  ip[17] = 0U;
+  ip[18] = 0U;
+  ip[19] = 1U;
+  // Router Alert option (RFC 2113): 0x94 0x04 0x00 0x00
+  ip[20] = 0x94U;
+  ip[21] = 0x04U;
+  auto csum16 = [](const uint8_t* d, size_t n) -> uint16_t {
+    uint32_t s = 0U;
+    for (size_t i = 0; i + 1U < n; i += 2U) {
+      s += (static_cast<uint32_t>(d[i]) << 8) | d[i + 1U];
+    }
+    while ((s >> 16) != 0U) s = (s & 0xFFFFU) + (s >> 16);
+    return static_cast<uint16_t>(~s & 0xFFFFU);
+  };
+  const uint16_t ip_cs = csum16(ip, 24U);
+  ip[10] = static_cast<uint8_t>((ip_cs >> 8) & 0xFFU);
+  ip[11] = static_cast<uint8_t>(ip_cs & 0xFFU);
+
+  uint8_t* igmp = ip + 24U;
+  igmp[0] = 0x11U;  // Membership Query
+  igmp[1] = 10U;    // Max Resp Time = 1.0 s (10 * 100 ms)
+  const uint16_t igmp_cs = csum16(igmp, 8U);
+  igmp[2] = static_cast<uint8_t>((igmp_cs >> 8) & 0xFFU);
+  igmp[3] = static_cast<uint8_t>(igmp_cs & 0xFFU);
+
+  (void)ap_->send_eth(frame, sizeof(frame));
+  last_igmp_query_us_ = now_us_;
 }
 
 void NetStack::poll(uint64_t now_us) {
@@ -181,6 +306,7 @@ void NetStack::poll(uint64_t now_us) {
           ap_->recv_eth(rx_eth_scratch_, sizeof(rx_eth_scratch_));
       if (n == 0U) break;
       delivered++;
+      snoop_igmp(rx_eth_scratch_, n, now_us);
       struct pbuf* p = pbuf_alloc(PBUF_RAW, static_cast<u16_t>(n), PBUF_POOL);
       if (p == nullptr) break;
       if (pbuf_take(p, rx_eth_scratch_, static_cast<u16_t>(n)) != ERR_OK ||
@@ -190,6 +316,19 @@ void NetStack::poll(uint64_t now_us) {
     }
     if (delivered == 0U) break;
   }
+
+  // Expire multicast subscription when all Wi-Fi STAs disconnect, and refresh
+  // active listeners via IGMPv2 General Query every 30 s.
+  if (ap_->authorized_client_count() == 0U) {
+    mcast_sub_until_us_ = 0ULL;
+  } else if (mcast_sub_until_us_ > now_us &&
+             (last_igmp_query_us_ == 0ULL ||
+              (now_us - last_igmp_query_us_) >= kIgmpQueryIntervalUs)) {
+    send_igmp_general_query();
+  }
+
+  // Flush any pending coalesced WebSocket CAN batches whose 12 ms window hit.
+  http_ws_.flush_ws_batches(now_us, false);
 
   sys_check_timeouts();
 }

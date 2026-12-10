@@ -67,6 +67,9 @@ void HttpWsServer::close_slot(ConnSlot& slot, bool abort_conn) {
     slot.idle_ticks = 0U;
     slot.ws_stall_ticks = 0U;
     slot.ws_ping_sent = false;
+    slot.ws_batch_len = 0U;
+    slot.ws_batch_frames = 0U;
+    slot.ws_batch_first_us = 0ULL;
     return;
   }
 
@@ -78,6 +81,9 @@ void HttpWsServer::close_slot(ConnSlot& slot, bool abort_conn) {
     slot.idle_ticks = 0U;
     slot.ws_stall_ticks = 0U;
     slot.ws_ping_sent = false;
+    slot.ws_batch_len = 0U;
+    slot.ws_batch_frames = 0U;
+    slot.ws_batch_first_us = 0ULL;
     tcp_arg(pcb, nullptr);
     tcp_recv(pcb, nullptr);
     tcp_sent(pcb, nullptr);
@@ -114,6 +120,9 @@ void HttpWsServer::close_slot(ConnSlot& slot, bool abort_conn) {
   slot.idle_ticks = 0U;
   slot.ws_stall_ticks = 0U;
   slot.ws_ping_sent = false;
+  slot.ws_batch_len = 0U;
+  slot.ws_batch_frames = 0U;
+  slot.ws_batch_first_us = 0ULL;
 }
 
 err_t HttpWsServer::on_accept(void* arg, struct tcp_pcb* newpcb, err_t err) {
@@ -187,6 +196,9 @@ err_t HttpWsServer::on_accept(void* arg, struct tcp_pcb* newpcb, err_t err) {
   free_slot->idle_ticks = 0U;
   free_slot->ws_stall_ticks = 0U;
   free_slot->ws_ping_sent = false;
+  free_slot->ws_batch_len = 0U;
+  free_slot->ws_batch_frames = 0U;
+  free_slot->ws_batch_first_us = 0ULL;
 
   tcp_arg(newpcb, free_slot);
   tcp_recv(newpcb, on_recv);
@@ -204,11 +216,12 @@ void HttpWsServer::on_err(void* arg, err_t) {
   slot->mode = SlotMode::unused;
   slot->rx_len = 0U;
   slot->asset_offset = 0U;
-  if (!slot->ws_ping_sent) {
-    slot->idle_ticks = 0U;
-  }
+  slot->idle_ticks = 0U;
   slot->ws_stall_ticks = 0U;
   slot->ws_ping_sent = false;
+  slot->ws_batch_len = 0U;
+  slot->ws_batch_frames = 0U;
+  slot->ws_batch_first_us = 0ULL;
 }
 
 err_t HttpWsServer::on_poll(void* arg, struct tcp_pcb* tpcb) {
@@ -242,10 +255,10 @@ err_t HttpWsServer::on_poll(void* arg, struct tcp_pcb* tpcb) {
     }
   } else if (slot->mode == SlotMode::websocket) {
     // H12 / NET-5 & NET-7: detect stalled readers (queued data making zero ACK
-    // progress for ~5 s) and probe idle peers with Ping at 6 s, closing at 10 s.
+    // progress for ~8 s) and probe idle peers with Ping at 6 s, closing at 10 s.
     if (slot->pcb->unacked != nullptr || slot->pcb->unsent != nullptr) {
       slot->ws_stall_ticks++;
-      if (slot->ws_stall_ticks >= 10U) {
+      if (slot->ws_stall_ticks >= 16U) {
         srv->close_slot(*slot, true);
       }
     } else {
@@ -291,6 +304,8 @@ err_t HttpWsServer::on_sent(void* arg, struct tcp_pcb* tpcb, u16_t) {
         slot->pcb->unsent == nullptr) {
       srv->close_slot(*slot, false);
     }
+  } else if (slot->mode == SlotMode::websocket && slot->ws_batch_len >= 1024U) {
+    (void)srv->flush_ws_batch(*slot);
   }
 
   const bool aborted = srv->active_cb_aborted_;
@@ -440,10 +455,43 @@ void HttpWsServer::pump_asset_chunk(ConnSlot& slot) {
   }
 }
 
+bool HttpWsServer::flush_ws_batch(ConnSlot& slot) {
+  if (slot.pcb == nullptr || slot.mode != SlotMode::websocket) return false;
+  if (slot.ws_batch_len == 0U) return true;
+
+  const u16_t sndbuf = tcp_sndbuf(slot.pcb);
+  if (sndbuf < slot.ws_batch_len) return false;
+  const u16_t used = (TCP_SND_BUF > sndbuf)
+                         ? static_cast<u16_t>(TCP_SND_BUF - sndbuf)
+                         : 0U;
+  if (static_cast<size_t>(used) + slot.ws_batch_len > kWsMaxBufferedBytes) {
+    return false;
+  }
+  if (tcp_sndqueuelen(slot.pcb) + 2U > ((TCP_SND_QUEUELEN * 3U) / 4U)) {
+    return false;
+  }
+
+  if (tcp_write(slot.pcb, slot.ws_batch_buf, slot.ws_batch_len,
+                TCP_WRITE_FLAG_COPY) != ERR_OK) {
+    return false;
+  }
+  (void)tcp_output(slot.pcb);
+  ws_tx_count_ += slot.ws_batch_frames;
+  slot.ws_batch_len = 0U;
+  slot.ws_batch_frames = 0U;
+  slot.ws_batch_first_us = 0ULL;
+  return true;
+}
+
 bool HttpWsServer::send_ws_frame(ConnSlot& slot, uint8_t opcode,
                                  const uint8_t* payload, size_t len,
                                  bool is_live_stream) {
   if (slot.pcb == nullptr || slot.mode != SlotMode::websocket) return false;
+  // Preserve wire frame order by flushing any queued coalesced binary frames
+  // ahead of control / JSON / Close frames.
+  if (!is_live_stream && slot.ws_batch_len > 0U) {
+    (void)flush_ws_batch(slot);
+  }
   const size_t flen = http_ws::encode_ws_frame(
       opcode, payload, len, ws_tx_scratch_, sizeof(ws_tx_scratch_));
   if (flen == 0U) return false;
@@ -458,7 +506,9 @@ bool HttpWsServer::send_ws_frame(ConnSlot& slot, uint8_t opcode,
                            ? static_cast<u16_t>(TCP_SND_BUF - sndbuf)
                            : 0U;
     if (static_cast<size_t>(used) + flen > kWsMaxBufferedBytes) return false;
-    if (tcp_sndqueuelen(slot.pcb) + 2U > (TCP_SND_QUEUELEN / 2U)) return false;
+    if (tcp_sndqueuelen(slot.pcb) + 2U > ((TCP_SND_QUEUELEN * 3U) / 4U)) {
+      return false;
+    }
   }
 
   if (tcp_write(slot.pcb, ws_tx_scratch_, static_cast<u16_t>(flen),
@@ -540,6 +590,12 @@ void HttpWsServer::handle_http_rx(ConnSlot& slot) {
     slot.idle_ticks = 0U;
     slot.ws_stall_ticks = 0U;
     slot.ws_ping_sent = false;
+    slot.ws_batch_len = 0U;
+    slot.ws_batch_frames = 0U;
+    slot.ws_batch_first_us = 0ULL;
+    // We coalesce binary CAN WS frames explicitly in ws_batch_buf; disabling
+    // Nagle avoids 40-200 ms Nagle/Delayed-ACK stalls over Wi-Fi.
+    tcp_nagle_disable(slot.pcb);
 
     // Immediately push current status JSON (never containing wifi_password).
     if (cb_.format_status != nullptr) {
@@ -745,12 +801,49 @@ void HttpWsServer::broadcast_ws_text(const char* json, size_t len,
 }
 
 void HttpWsServer::broadcast_ws_binary(const uint8_t* env, size_t len,
-                                       int exclude_slot) {
+                                       int exclude_slot, uint64_t now_us) {
   if (env == nullptr || len == 0U) return;
+  const size_t flen = http_ws::encode_ws_frame(
+      0x02U, env, len, ws_tx_scratch_, sizeof(ws_tx_scratch_));
+  if (flen == 0U || flen > kWsBatchMaxBytes) return;
+
   for (auto& s : slots_) {
-    if (s.mode == SlotMode::websocket && s.pcb != nullptr &&
-        s.index != exclude_slot) {
-      (void)send_ws_frame(s, 0x02U, env, len, true);
+    if (s.mode != SlotMode::websocket || s.pcb == nullptr ||
+        s.index == exclude_slot) {
+      continue;
+    }
+    // If adding this frame would overflow the batch buffer, flush first.
+    if (static_cast<size_t>(s.ws_batch_len) + flen > kWsBatchMaxBytes) {
+      if (!flush_ws_batch(s)) {
+        // TCP send window / queue cap temporarily full on this client:
+        // drop this live frame rather than blocking other clients or HTTP.
+        continue;
+      }
+    }
+    if (s.ws_batch_len == 0U) {
+      s.ws_batch_first_us = now_us;
+    }
+    std::memcpy(s.ws_batch_buf + s.ws_batch_len, ws_tx_scratch_, flen);
+    s.ws_batch_len = static_cast<uint16_t>(s.ws_batch_len + flen);
+    s.ws_batch_frames++;
+
+    // Flush immediately once near a full TCP MSS (~40 CAN frames in 1 MPDU).
+    if (s.ws_batch_len >= 1200U) {
+      (void)flush_ws_batch(s);
+    }
+  }
+}
+
+void HttpWsServer::flush_ws_batches(uint64_t now_us, bool force) {
+  for (auto& s : slots_) {
+    if (s.mode != SlotMode::websocket || s.pcb == nullptr ||
+        s.ws_batch_len == 0U) {
+      continue;
+    }
+    if (force || s.ws_batch_len >= 1024U || s.ws_batch_first_us == 0ULL ||
+        now_us < s.ws_batch_first_us ||
+        (now_us - s.ws_batch_first_us) >= kWsBatchFlushUs) {
+      (void)flush_ws_batch(s);
     }
   }
 }

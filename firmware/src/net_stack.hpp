@@ -36,10 +36,18 @@ class NetStack {
   }
   void broadcast_ws_binary(const uint8_t* env, size_t len,
                            int exclude_slot = -1) {
-    http_ws_.broadcast_ws_binary(env, len, exclude_slot);
+    http_ws_.broadcast_ws_binary(env, len, exclude_slot, now_us_);
   }
-  bool send_udp_dronecan(const uint8_t* udp_pkt, size_t udp_len) {
-    return udp_bridge_.send_udp_packet(udp_pkt, udp_len);
+  void flush_ws_batches(bool force = false) {
+    http_ws_.flush_ws_batches(now_us_, force);
+  }
+  bool send_udp_dronecan(const uint8_t* udp_pkt, size_t udp_len);
+  bool has_mcast_subscriber() const {
+    return mcast_sub_until_us_ > now_us_ && ap_ != nullptr &&
+           ap_->authorized_client_count() > 0U;
+  }
+  void note_mcast_subscriber() {
+    mcast_sub_until_us_ = now_us_ + kMcastSubLeaseUs;
   }
 
   size_t ws_client_count() const { return http_ws_.ws_client_count(); }
@@ -65,12 +73,21 @@ class NetStack {
   static void on_dhcp_udp_recv(void* arg, struct udp_pcb* pcb, struct pbuf* p,
                                const ip_addr_t* addr, u16_t port);
 
+  static constexpr uint64_t kMcastSubLeaseUs = 90000000ULL;    // 90 s
+  static constexpr uint64_t kIgmpQueryIntervalUs = 30000000ULL;  // 30 s
+
+  void snoop_igmp(const uint8_t* eth, size_t len, uint64_t now_us);
+  void send_igmp_general_query();
+
   WifiAp* ap_ = nullptr;
   struct netif netif_{};
   struct udp_pcb* dhcp_pcb_ = nullptr;
   DhcpServerCore dhcp_core_{};
   HttpWsServer http_ws_{};
   UdpDroneCanBridge udp_bridge_{};
+  uint8_t mcast_group_ip_[4]{239, 65, 82, 0};
+  uint64_t mcast_sub_until_us_ = 0ULL;
+  uint64_t last_igmp_query_us_ = 0ULL;
   uint64_t now_us_ = 0ULL;
   uint32_t dhcp_rx_count_ = 0U;
   uint32_t dhcp_tx_count_ = 0U;

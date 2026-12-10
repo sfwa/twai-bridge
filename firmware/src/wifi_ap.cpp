@@ -374,7 +374,10 @@ void WifiAp::flush_dtim_mcast() {
     mcast_q_count_ = 0U;
     return;
   }
-  for (size_t i = 0; i < mcast_q_count_; i++) {
+  // Transmit at most 3 group frames per DTIM beacon so we never fill
+  // WifiMac::tx_ring_ (depth 8) and starve unicast TCP ACKs / WebSockets.
+  const size_t send_n = mcast_q_count_ < 3U ? mcast_q_count_ : 3U;
+  for (size_t i = 0; i < send_n; i++) {
     const EthSlot& s = mcast_q_[i];
     if (s.len < 14U) continue;
     const uint8_t* dst = s.data;
@@ -382,7 +385,7 @@ void WifiAp::flush_dtim_mcast() {
     const uint16_t ethertype = load_be16(s.data + 12U);
     const uint8_t* payload = s.data + 14U;
     const size_t payload_len = s.len - 14U;
-    const bool more_data = (i + 1U < mcast_q_count_);
+    const bool more_data = (i + 1U < send_n);
     if (transmit_data_to(dst, src, ethertype, payload, payload_len, gtk_,
                          gtk_id_, gtk_tx_pn_, use_wpa2_, false,
                          mucore::hal::WifiTxRate::g_6m, more_data)) {
@@ -390,7 +393,15 @@ void WifiAp::flush_dtim_mcast() {
       stats_.ps_flushed++;
     }
   }
-  mcast_q_count_ = 0U;
+  const size_t rem = mcast_q_count_ - send_n;
+  for (size_t i = 0; i < rem; i++) {
+    const EthSlot& src = mcast_q_[send_n + i];
+    mcast_q_[i].len = src.len;
+    if (src.len > 0U) {
+      std::memcpy(mcast_q_[i].data, src.data, src.len);
+    }
+  }
+  mcast_q_count_ = rem;
 }
 
 void WifiAp::send_beacon(uint64_t now_us) {
@@ -723,9 +734,14 @@ bool WifiAp::send_or_queue_group(const uint8_t dst[6], const uint8_t src[6],
   if (any_client_sleeping()) {
     // H13: Buffer group-addressed frames for delivery right after next DTIM
     // beacon when at least one authorized station is in Power Save (PM=1).
-    if (mcast_q_count_ >= kMcastQueueDepth) {
+    const bool was_full = (mcast_q_count_ >= kMcastQueueDepth);
+    if (was_full) {
       for (size_t i = 0; i + 1U < kMcastQueueDepth; i++) {
-        mcast_q_[i] = mcast_q_[i + 1U];
+        const EthSlot& src_slot = mcast_q_[i + 1U];
+        mcast_q_[i].len = src_slot.len;
+        if (src_slot.len > 0U) {
+          std::memcpy(mcast_q_[i].data, src_slot.data, src_slot.len);
+        }
       }
       mcast_q_count_ = kMcastQueueDepth - 1U;
     }
@@ -738,8 +754,16 @@ bool WifiAp::send_or_queue_group(const uint8_t dst[6], const uint8_t src[6],
     if (payload_len > 0U) {
       std::memcpy(s.data + 14U, payload, payload_len);
     }
-    stats_.ps_buffered++;
+    if (!was_full) stats_.ps_buffered++;
     return true;
+  }
+
+  // Keep WifiMac::tx_ring_ responsive for unicast TCP/HTTP/WS: drop best-effort
+  // IPv4 multicast if 3+ frames are already pending on the radio (never drop ARP).
+  if (ethertype == 0x0800U) {
+    const uint32_t completed = mac_.tx_done_count() + mac_.tx_fail_count();
+    const int32_t queued = static_cast<int32_t>(mac_tx_submitted_ - completed);
+    if (queued >= 3) return false;
   }
 
   const bool ok = transmit_data_to(dst, src, ethertype, payload, payload_len,
@@ -842,7 +866,7 @@ void WifiAp::handle_data(const MacHeader& hdr, const uint8_t* mpdu, size_t len,
   // Deliver Ethernet II frame (dst=addr3, src=addr2, ethertype, payload) to
   // lwIP RX queue.
   if (14U + payload_len > kMaxEthFrameBytes) return;
-  EthSlot slot{};
+  EthSlot slot;
   slot.len = static_cast<uint16_t>(14U + payload_len);
   std::memcpy(slot.data, hdr.addr3, 6U);
   std::memcpy(slot.data + 6U, hdr.addr2, 6U);
@@ -909,9 +933,12 @@ bool WifiAp::enqueue_unicast_frame(const uint8_t dst_mac[6],
   }
   for (auto& pf : ps_q_) {
     if (!pf.valid) {
-      pf = PsFrame{};
       pf.valid = true;
       pf.was_ps_buffered = ps_buffered;
+      pf.has_mpdu_seq = false;
+      pf.mpdu_seq = 0U;
+      pf.mpdu_pn = 0ULL;
+      pf.retries = 0U;
       std::memcpy(pf.dst_mac, dst_mac, 6U);
       pf.enqueued_us = now_us_;
       pf.len = static_cast<uint16_t>(len);
@@ -940,10 +967,31 @@ void WifiAp::remove_queue_index(size_t idx) {
       inflight_.q_index--;
     }
   }
+  // Compact only populated slots and copy only `len` bytes per frame (avoids
+  // shifting 15 x 1.5 KiB empty slots on every unicast TX completion).
+  size_t last = idx;
   for (size_t j = idx; j + 1U < kPsQueueDepth; j++) {
-    ps_q_[j] = ps_q_[j + 1U];
+    const PsFrame& src = ps_q_[j + 1U];
+    if (!src.valid) {
+      last = j;
+      break;
+    }
+    PsFrame& dst = ps_q_[j];
+    dst.valid = true;
+    dst.was_ps_buffered = src.was_ps_buffered;
+    dst.has_mpdu_seq = src.has_mpdu_seq;
+    dst.mpdu_seq = src.mpdu_seq;
+    dst.mpdu_pn = src.mpdu_pn;
+    dst.retries = src.retries;
+    std::memcpy(dst.dst_mac, src.dst_mac, 6U);
+    dst.enqueued_us = src.enqueued_us;
+    dst.len = src.len;
+    if (src.len > 0U) {
+      std::memcpy(dst.data, src.data, src.len);
+    }
+    last = j + 1U;
   }
-  ps_q_[kPsQueueDepth - 1U].valid = false;
+  ps_q_[last].valid = false;
 }
 
 void WifiAp::pump_tx(uint64_t now_us) {
@@ -1087,7 +1135,7 @@ void WifiAp::poll(uint64_t now_us) {
 
   // Drain received MPDUs from MAC ring.
   mucore::hal::WifiRxMeta meta{};
-  for (int i = 0; i < 12; i++) {
+  for (int i = 0; i < 16; i++) {
     const size_t n = mac_.receive(rx_mpdu_buf_, sizeof(rx_mpdu_buf_), meta);
     if (n == 0U) break;
     handle_rx_mpdu(rx_mpdu_buf_, n, now_us);
