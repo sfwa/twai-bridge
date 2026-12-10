@@ -1,0 +1,605 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SFWA · TWAI-Bridge DroneCAN Console</title>
+<link rel="stylesheet" href="./style.css">
+</head>
+<body>
+<div class="shell">
+  <header class="topbar">
+    <div class="brand-group">
+      <div class="brand">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="28" height="28" aria-hidden="true">
+          <rect width="128" height="128" rx="22" fill="#FF8000"/>
+          <g transform="rotate(-12 64 64)">
+            <path d="M99 38H43a13 13 0 0 0 0 26h40a13 13 0 0 1 0 26H25" fill="none" stroke="#242620" stroke-width="10"/>
+            <circle cx="99" cy="38" r="9.5" fill="#242620"/>
+            <circle cx="99" cy="38" r="3.8" fill="#FF8000"/>
+          </g>
+        </svg>
+        <span>sfwa / twai-bridge</span>
+      </div>
+      <span class="brand-sub" id="wasm-badge">WASM loading…</span>
+    </div>
+
+    <div class="topbar-controls">
+      <div class="conn-group">
+        <span class="pill pill-skip" id="conn-pill">disconnected</span>
+        <input type="text" id="bridge-host" class="mono" style="width:150px" placeholder="192.168.4.1" title="Bridge HTTP/WebSocket host (default DHCP IP 192.168.4.1)">
+        <button class="btn btn-primary btn-sm" id="btn-connect">Connect</button>
+        <button class="btn btn-sm" id="btn-demo" title="Run in-browser simulated DroneCAN bus via WASM">Demo Bus</button>
+        <button class="btn btn-sm" id="btn-disconnect" disabled>Disconnect</button>
+      </div>
+
+      <div class="seg" role="group" aria-label="Codec engine">
+        <button id="codec-sfwa" class="active" title="Use sfwa-dronecan C11 codec &amp; transport in WASM">sfwa-dronecan</button>
+        <button id="codec-canard" title="Use upstream libcanard codec &amp; transport in WASM">libcanard</button>
+      </div>
+
+      <div class="conn-group">
+        <span class="muted" style="font-size:11.5px">GUI Node</span>
+        <input type="number" id="gui-node-id" class="mono" min="0" max="127" value="127" style="width:60px" title="Local GUI DroneCAN node ID (0 = passive anonymous)">
+      </div>
+
+      <button class="btn btn-sm" id="btn-theme" title="Toggle light/dark theme">Theme</button>
+    </div>
+  </header>
+
+  <div class="meta-bar">
+    <div class="meta-items">
+      <span>UDP Multicast: <strong id="meta-udp">239.65.82.0:57732</strong></span>
+      <span>Bridge Mode: <strong id="meta-mode">allocator (#127)</strong></span>
+      <span>RX/TX: <strong id="meta-rxtx">0 / 0</strong></span>
+      <span>Transfers: <strong id="meta-xfers">0</strong></span>
+      <span>Rate: <strong id="meta-fps">0.0 FPS</strong></span>
+      <span>Captured: <strong id="meta-cap">0 frames</strong></span>
+    </div>
+    <canvas id="fps-spark" class="sparkline" width="300" height="52" title="Bus frame rate (frames/sec)"></canvas>
+  </div>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab-btn active" data-tab="monitor">Bus Monitor <span class="tab-count" id="cnt-monitor">0</span></button>
+    <button class="tab-btn" data-tab="nodes">Nodes &amp; Bridge <span class="tab-count" id="cnt-nodes">0</span></button>
+    <button class="tab-btn" data-tab="firmware">Firmware Update</button>
+    <button class="tab-btn" data-tab="injector">Traffic Injector <span class="tab-count" id="cnt-jobs">0</span></button>
+    <button class="tab-btn" data-tab="capture">Capture &amp; Replay <span class="tab-count" id="cnt-cap">0</span></button>
+    <button class="tab-btn" data-tab="plotter">Plotter <span class="tab-count" id="cnt-plot">0</span></button>
+  </nav>
+
+  <!-- ==================== TAB 1: BUS MONITOR ==================== -->
+  <section class="tab-panel active" id="tab-monitor">
+    <div class="toolbar">
+      <button class="btn btn-sm" id="btn-mon-pause">Pause</button>
+      <button class="btn btn-sm" id="btn-mon-clear">Clear View</button>
+      <div class="seg">
+        <button id="view-frames" class="active">CAN Frames</button>
+        <button id="view-transfers">Transfers</button>
+      </div>
+      <label>Dir
+        <select id="flt-dir">
+          <option value="all">All</option>
+          <option value="rx">RX</option>
+          <option value="tx">TX</option>
+        </select>
+      </label>
+      <label>Kind
+        <select id="flt-kind">
+          <option value="all">All</option>
+          <option value="message">Messages</option>
+          <option value="request">Svc Requests</option>
+          <option value="response">Svc Responses</option>
+          <option value="anonymous">Anonymous</option>
+        </select>
+      </label>
+      <label>Node
+        <input type="text" id="flt-node" class="mono" placeholder="e.g. 42 or 10-55" style="width:110px">
+      </label>
+      <label>Type / ID
+        <input type="text" id="flt-type" class="mono" placeholder="NodeStatus, 341…" style="width:165px">
+      </label>
+      <label><input type="checkbox" id="chk-autoscroll" checked> Auto-scroll</label>
+      <label><input type="checkbox" id="chk-compare" checked> Dual-codec diff</label>
+      <button class="btn btn-sm" id="btn-inject-edge" title="Inject a classic CAN edge-case frame demonstrating sfwa-dronecan vs libcanard codec divergence">Test Codec Diff</button>
+    </div>
+
+    <div class="grid-split">
+      <div class="table-wrap" id="mon-table-wrap">
+        <table class="data-table">
+          <thead id="mon-thead"></thead>
+          <tbody id="mon-tbody"></tbody>
+        </table>
+      </div>
+
+      <div class="card stack" id="dissector-card">
+        <div class="card-head" style="margin-bottom:0">
+          <h3 class="card-title">Packet Dissector</h3>
+          <div class="seg">
+            <button id="disp-decoded" class="active">Decoded</button>
+            <button id="disp-encoded">Encoded</button>
+            <button id="disp-diff">Compare Codecs</button>
+          </div>
+        </div>
+        <div id="dissector-meta" class="muted" style="font-size:12px">Select any CAN frame or DroneCAN transfer to inspect its encoded wire bytes and decoded DSDL fields.</div>
+        <div id="dissector-body"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== TAB 2: NODES & BRIDGE ==================== -->
+  <section class="tab-panel" id="tab-nodes">
+    <div class="grid-split">
+      <div class="stack">
+        <div class="card">
+          <div class="card-head">
+            <h3 class="card-title">Online Nodes (uavcan.protocol.NodeStatus)</h3>
+            <span class="muted" style="font-size:12px">Click a node to inspect info, parameters, restart, or flash firmware</span>
+          </div>
+          <div class="table-wrap" style="max-height:290px">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>NID</th>
+                  <th>Name</th>
+                  <th>Mode</th>
+                  <th>Health</th>
+                  <th>Uptime</th>
+                  <th>VSSC</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="nodes-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" id="node-inspector-card">
+          <div class="card-head">
+            <h3 class="card-title" id="insp-title">Node Inspector</h3>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button class="btn btn-sm" id="btn-insp-refresh" disabled>GetNodeInfo</button>
+              <button class="btn btn-sm btn-primary" id="btn-insp-fw" disabled>Update Firmware</button>
+              <button class="btn btn-sm btn-danger" id="btn-insp-restart" disabled>Restart Node</button>
+            </div>
+          </div>
+          <div id="insp-info" class="muted">Select a node from the table above.</div>
+
+          <div class="mt-12" id="insp-params-section" style="display:none">
+            <div class="card-head">
+              <h4 class="card-title" style="font-size:13px">Configuration Parameters (uavcan.protocol.param)</h4>
+              <div style="display:flex;gap:6px">
+                <button class="btn btn-sm btn-primary" id="btn-param-fetch">Fetch All</button>
+                <button class="btn btn-sm" id="btn-param-save">Store All</button>
+                <button class="btn btn-sm btn-danger" id="btn-param-erase">Erase All</button>
+              </div>
+            </div>
+            <div class="table-wrap" style="max-height:260px">
+              <table class="data-table">
+                <thead>
+                  <tr><th>Idx</th><th>Name</th><th>Type</th><th>Value</th><th>Default</th><th>Min</th><th>Max</th><th></th></tr>
+                </thead>
+                <tbody id="params-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="stack">
+        <div class="card">
+          <div class="card-head">
+            <h3 class="card-title">Bridge Device &amp; Node ID Allocation</h3>
+            <span class="pill pill-accent" id="bridge-hw-pill">ESP32-C3</span>
+          </div>
+          <div class="form-grid">
+            <div class="field-group">
+              <label for="cfg-node-mode">Bridge DroneCAN Role</label>
+              <select id="cfg-node-mode">
+                <option value="allocator">Node ID Allocator (Server)</option>
+                <option value="static">Static Node ID</option>
+                <option value="dynamic">Dynamic Allocation Client</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="cfg-static-id">Static / Allocator Node ID</label>
+              <input type="number" id="cfg-static-id" class="mono" min="1" max="127" value="127">
+            </div>
+            <div class="field-group">
+              <label for="cfg-pref-id">Dynamic Preferred ID (0=any)</label>
+              <input type="number" id="cfg-pref-id" class="mono" min="0" max="125" value="0">
+            </div>
+            <div class="field-group">
+              <label for="cfg-alloc-range">Allocator Pool (Min – Max)</label>
+              <div style="display:flex;gap:4px">
+                <input type="number" id="cfg-alloc-min" class="mono" min="1" max="125" value="1" style="width:50%">
+                <input type="number" id="cfg-alloc-max" class="mono" min="1" max="125" value="125" style="width:50%">
+              </div>
+            </div>
+            <div class="field-group">
+              <label for="cfg-bitrate">TWAI Bitrate (bit/s)</label>
+              <select id="cfg-bitrate" class="mono">
+                <option value="1000000">1000000 (1 Mbps)</option>
+                <option value="500000">500000 (500 kbps)</option>
+                <option value="250000">250000 (250 kbps)</option>
+                <option value="125000">125000 (125 kbps)</option>
+              </select>
+            </div>
+            <div class="field-group" style="justify-content:flex-end">
+              <button class="btn btn-primary" id="btn-apply-cfg">Apply Bridge Config</button>
+            </div>
+          </div>
+
+          <h4 class="card-title mt-12 mb-8" style="font-size:12.5px">Dynamic Node ID Allocation Table</h4>
+          <div class="table-wrap" style="max-height:175px">
+            <table class="data-table">
+              <thead><tr><th>Node ID</th><th>16-byte Hardware Unique ID</th></tr></thead>
+              <tbody id="alloc-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3 class="card-title">Log Messages (uavcan.protocol.debug.LogMessage)</h3>
+            <div style="display:flex;gap:6px;align-items:center">
+              <select id="log-level-filter" style="font-size:11.5px">
+                <option value="0">All levels</option>
+                <option value="1">INFO+</option>
+                <option value="2">WARNING+</option>
+                <option value="3">ERROR only</option>
+              </select>
+              <button class="btn btn-sm" id="btn-log-clear">Clear</button>
+            </div>
+          </div>
+          <div class="table-wrap" style="max-height:230px">
+            <table class="data-table">
+              <thead><tr><th>Time</th><th>NID</th><th>Level</th><th>Source</th><th>Text</th></tr></thead>
+              <tbody id="logs-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== TAB 3: FIRMWARE UPDATE ==================== -->
+  <section class="tab-panel" id="tab-firmware">
+    <div class="grid-2">
+      <div class="card stack">
+        <div class="card-head" style="margin-bottom:0">
+          <h3 class="card-title">Remote DroneCAN Firmware Update</h3>
+          <span class="pill pill-info" id="fw-state-pill">idle</span>
+        </div>
+        <p class="muted" style="margin:0;font-size:12.5px">
+          Serves the selected binary via the in-browser <code>uavcan.protocol.file.{GetInfo,Read}</code> file server
+          and sends <code>uavcan.protocol.file.BeginFirmwareUpdate</code> to the target node.
+        </p>
+
+        <div class="form-grid">
+          <div class="field-group">
+            <label for="fw-target-node">Target Node ID</label>
+            <select id="fw-target-select"></select>
+          </div>
+          <div class="field-group">
+            <label for="fw-target-manual">Or Manual Node ID</label>
+            <input type="number" id="fw-target-manual" class="mono" min="1" max="127" value="42">
+          </div>
+        </div>
+
+        <div class="dropzone" id="fw-dropzone">
+          <input type="file" id="fw-file-input" style="display:none" accept=".bin,.uavcan,.img,*/*">
+          <div style="font-weight:600">Drop firmware binary here or click to browse</div>
+          <div class="muted" style="font-size:12px;margin-top:4px" id="fw-file-meta">No firmware image staged</div>
+        </div>
+
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn btn-primary" id="btn-fw-start" disabled>Start Firmware Update</button>
+          <button class="btn btn-danger" id="btn-fw-abort" disabled>Abort</button>
+          <button class="btn" id="btn-fw-sample" title="Stage a synthetic 4 KiB firmware image for testing with Demo Bus">Load 4 KiB Sample Image</button>
+        </div>
+
+        <div>
+          <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px">
+            <span id="fw-status-text" class="muted">Ready</span>
+            <span id="fw-pct-text" class="mono">0.0%</span>
+          </div>
+          <div class="progress"><div class="progress-fill" id="fw-progress-fill"></div></div>
+        </div>
+
+        <ul class="kv-list" id="fw-kv">
+          <li><span class="k">File Server Node ID</span><span class="v" id="fw-srv-nid">127</span></li>
+          <li><span class="k">GetInfo / Read Chunks</span><span class="v" id="fw-hits">0 / 0</span></li>
+          <li><span class="k">Bytes Served</span><span class="v" id="fw-bytes">0 B</span></li>
+        </ul>
+      </div>
+
+      <div class="card stack">
+        <div class="card-head" style="margin-bottom:0">
+          <h3 class="card-title">Update Transfer Log</h3>
+        </div>
+        <pre class="code-box" id="fw-log" style="min-height:360px;max-height:480px">Select a target node and firmware binary to begin.</pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== TAB 4: TRAFFIC INJECTOR ==================== -->
+  <section class="tab-panel" id="tab-injector">
+    <div class="grid-split">
+      <div class="card stack">
+        <div class="card-head" style="margin-bottom:0">
+          <h3 class="card-title">DroneCAN Traffic Injector</h3>
+          <div style="display:flex;gap:5px;flex-wrap:wrap" id="inj-presets"></div>
+        </div>
+
+        <div class="form-grid">
+          <div class="field-group" style="grid-column:span 2">
+            <label for="inj-type-search">Filter &amp; Select DSDL Type (147 types)</label>
+            <div style="display:flex;gap:6px">
+              <input type="text" id="inj-type-search" class="mono" placeholder="Search type…" style="width:150px">
+              <select id="inj-type-select" class="mono" style="flex:1"></select>
+            </div>
+          </div>
+          <div class="field-group">
+            <label for="inj-part">Transfer Kind</label>
+            <select id="inj-part">
+              <option value="message">Broadcast Message</option>
+              <option value="request">Service Request</option>
+              <option value="response">Service Response</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="inj-priority">Priority (0–31)</label>
+            <input type="number" id="inj-priority" class="mono" min="0" max="31" value="16">
+          </div>
+          <div class="field-group">
+            <label for="inj-src">Source Node ID</label>
+            <input type="number" id="inj-src" class="mono" min="0" max="127" value="127">
+          </div>
+          <div class="field-group">
+            <label for="inj-dst">Destination Node ID</label>
+            <input type="number" id="inj-dst" class="mono" min="0" max="127" value="42">
+          </div>
+          <div class="field-group">
+            <label for="inj-format">Frame Format</label>
+            <select id="inj-format">
+              <option value="classic">Classic CAN (TAO on)</option>
+              <option value="fd">CAN FD (TAO off)</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="inj-tid">Transfer ID (-1 = auto)</label>
+            <input type="number" id="inj-tid" class="mono" min="-1" max="31" value="-1">
+          </div>
+        </div>
+
+        <div>
+          <div class="card-head" style="margin-bottom:6px">
+            <h4 class="card-title" style="font-size:12.5px">Field Data</h4>
+            <div class="seg">
+              <button id="inj-mode-form" class="active">Form Editor</button>
+              <button id="inj-mode-json">Raw JSON</button>
+            </div>
+          </div>
+          <div id="inj-form-container" class="dsdl-field-tree"></div>
+          <textarea id="inj-json-editor" class="mono" rows="12" style="width:100%;display:none"></textarea>
+        </div>
+
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <button class="btn btn-primary" id="btn-inj-send">Send Once</button>
+          <span class="muted" style="font-size:12px">Periodic:</span>
+          <input type="number" id="inj-rate-hz" class="mono" min="0.2" max="50" step="0.5" value="5" style="width:70px">
+          <span class="muted" style="font-size:12px">Hz</span>
+          <button class="btn" id="btn-inj-add-periodic">Start Periodic Job</button>
+          <button class="btn" id="btn-inj-reset-fields">Reset Defaults</button>
+        </div>
+      </div>
+
+      <div class="stack">
+        <div class="card stack">
+          <div class="card-head" style="margin-bottom:0">
+            <h3 class="card-title">Live Wire Preview</h3>
+            <span class="pill pill-accent" id="inj-preview-badge">0 B</span>
+          </div>
+          <pre class="code-box" id="inj-wire-preview" style="max-height:300px"></pre>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3 class="card-title">Active Periodic Publishers</h3>
+            <button class="btn btn-sm btn-danger" id="btn-inj-stop-all">Stop All</button>
+          </div>
+          <div class="table-wrap" style="max-height:220px">
+            <table class="data-table">
+              <thead><tr><th>Type</th><th>Rate</th><th>Src→Dst</th><th>Sent</th><th></th></tr></thead>
+              <tbody id="inj-jobs-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== TAB 5: CAPTURE & REPLAY ==================== -->
+  <section class="tab-panel" id="tab-capture">
+    <div class="grid-2">
+      <div class="card stack">
+        <div class="card-head" style="margin-bottom:0">
+          <h3 class="card-title">LocalStorage Capture &amp; Filtered Export</h3>
+          <span class="pill pill-pass" id="cap-rec-pill">recording</span>
+        </div>
+
+        <ul class="kv-list">
+          <li><span class="k">Captured Frames</span><span class="v" id="cap-stat-frames">0</span></li>
+          <li><span class="k">Capture Duration</span><span class="v" id="cap-stat-dur">0.00 s</span></li>
+          <li><span class="k">localStorage Footprint</span><span class="v" id="cap-stat-bytes">0 B</span></li>
+        </ul>
+
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <button class="btn btn-sm" id="btn-cap-toggle">Pause Recording</button>
+          <button class="btn btn-sm" id="btn-cap-save-now">Persist Now</button>
+          <button class="btn btn-sm btn-danger" id="btn-cap-clear">Clear Storage</button>
+          <label style="font-size:12px;color:var(--muted);display:inline-flex;gap:5px;align-items:center">
+            <input type="checkbox" id="chk-cap-auto" checked> Auto-save to localStorage
+          </label>
+        </div>
+
+        <h4 class="card-title mt-8" style="font-size:12.5px">Download Filters</h4>
+        <div class="form-grid">
+          <div class="field-group">
+            <label for="exp-start">Start Time (rel s)</label>
+            <input type="number" id="exp-start" class="mono" step="0.1" placeholder="0.0">
+          </div>
+          <div class="field-group">
+            <label for="exp-end">End Time (rel s)</label>
+            <input type="number" id="exp-end" class="mono" step="0.1" placeholder="end">
+          </div>
+          <div class="field-group">
+            <label for="exp-node-min">Min Node ID</label>
+            <input type="number" id="exp-node-min" class="mono" min="0" max="127" placeholder="0">
+          </div>
+          <div class="field-group">
+            <label for="exp-node-max">Max Node ID</label>
+            <input type="number" id="exp-node-max" class="mono" min="0" max="127" placeholder="127">
+          </div>
+          <div class="field-group">
+            <label for="exp-node-list">Specific Nodes / Ranges</label>
+            <input type="text" id="exp-node-list" class="mono" placeholder="e.g. 18,42,50-60">
+          </div>
+          <div class="field-group">
+            <label for="exp-node-match">Node Match</label>
+            <select id="exp-node-match">
+              <option value="either">Source or Destination</option>
+              <option value="src">Source Only</option>
+              <option value="dst">Destination Only</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="exp-traffic">Traffic Type</label>
+            <select id="exp-traffic">
+              <option value="all">All Traffic</option>
+              <option value="message">Broadcast Messages</option>
+              <option value="request">Service Requests</option>
+              <option value="response">Service Responses</option>
+              <option value="anonymous">Anonymous Messages</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="exp-dtid">Data Type / DTID Filter</label>
+            <input type="text" id="exp-dtid" class="mono" placeholder="e.g. NodeStatus or 341">
+          </div>
+        </div>
+
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+          <span class="muted" style="font-size:12.5px">Matching frames: <strong id="exp-match-count" class="mono">0</strong></span>
+          <div style="display:flex;gap:8px">
+            <button class="btn btn-primary" id="btn-exp-ndjson">Download .ndjson</button>
+            <button class="btn" id="btn-exp-json">Download .json</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card stack">
+        <div class="card-head" style="margin-bottom:0">
+          <h3 class="card-title">Upload &amp; Replay Timestamped Capture Vectors</h3>
+          <span class="pill pill-skip" id="rep-state-pill">empty</span>
+        </div>
+
+        <div class="dropzone" id="rep-dropzone">
+          <input type="file" id="rep-file-input" style="display:none" accept=".ndjson,.jsonl,.json,application/json,text/plain">
+          <div style="font-weight:600">Drop capture vector (.ndjson / .json) or click to browse</div>
+          <div class="muted" style="font-size:12px;margin-top:4px" id="rep-file-meta">Accepts twai-bridge-capture-v1 downloaded above</div>
+        </div>
+
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn btn-sm" id="btn-rep-from-cap">Load Current Filtered Capture</button>
+        </div>
+
+        <div class="form-grid">
+          <div class="field-group">
+            <label for="rep-target">Replay Destination</label>
+            <select id="rep-target">
+              <option value="local">Local Sniffer Playback (Offline Safe)</option>
+              <option value="tx">Inject onto Bridge Bus (TX)</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="rep-speed">Playback Speed</label>
+            <select id="rep-speed" class="mono">
+              <option value="0.25">0.25×</option>
+              <option value="0.5">0.5×</option>
+              <option value="1" selected>1.0× (Real-time)</option>
+              <option value="2">2.0×</option>
+              <option value="5">5.0×</option>
+              <option value="0">Burst (Max speed)</option>
+            </select>
+          </div>
+          <div class="field-group" style="justify-content:flex-end">
+            <label><input type="checkbox" id="rep-loop"> Loop playback</label>
+          </div>
+        </div>
+
+        <div>
+          <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px">
+            <span id="rep-pos-text" class="mono">0 / 0</span>
+            <span id="rep-dur-text" class="mono muted">0.00 s</span>
+          </div>
+          <input type="range" id="rep-scrub" min="0" max="0" value="0" style="width:100%">
+        </div>
+
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn btn-primary" id="btn-rep-play" disabled>Play</button>
+          <button class="btn" id="btn-rep-pause" disabled>Pause</button>
+          <button class="btn" id="btn-rep-step" disabled>Step</button>
+          <button class="btn" id="btn-rep-stop" disabled>Stop</button>
+        </div>
+
+        <ul class="kv-list" id="rep-summary">
+          <li><span class="k">Vector Format</span><span class="v" id="rep-meta-fmt">—</span></li>
+          <li><span class="k">Nodes Seen</span><span class="v" id="rep-meta-nodes">—</span></li>
+          <li><span class="k">Data Types</span><span class="v" id="rep-meta-types">—</span></li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== TAB 6: PLOTTER ==================== -->
+  <section class="tab-panel" id="tab-plotter">
+    <div class="card stack">
+      <div class="card-head" style="margin-bottom:0">
+        <h3 class="card-title">Real-Time Signal Plotter</h3>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button class="btn btn-sm" id="btn-plot-pause">Pause</button>
+          <button class="btn btn-sm" id="btn-plot-clear">Clear Data</button>
+        </div>
+      </div>
+
+      <div class="toolbar" style="margin-bottom:0">
+        <label>Node
+          <input type="text" id="plot-node" class="mono" value="*" placeholder="* or 42" style="width:65px">
+        </label>
+        <label>Type
+          <select id="plot-type" class="mono" style="max-width:290px"></select>
+        </label>
+        <label>Field Path
+          <input type="text" id="plot-field" class="mono" value="differential_pressure" placeholder="e.g. rpm or ned_velocity.0" style="width:200px">
+        </label>
+        <button class="btn btn-primary btn-sm" id="btn-plot-add">Add Trace</button>
+        <button class="btn btn-sm" id="btn-plot-preset">Demo Airspeed + ESC</button>
+      </div>
+
+      <div id="plot-legend" style="display:flex;gap:8px;flex-wrap:wrap"></div>
+      <canvas id="plot-canvas" class="plot-canvas" width="1200" height="380"></canvas>
+    </div>
+  </section>
+
+  <footer class="foot">
+    <span>SFWA TWAI-Bridge · Dual-codec WASM (<code>sfwa-dronecan</code> + <code>libcanard</code>) · DroneCAN Chapter 4.2 UDP over Bridge WebSocket</span>
+    <span id="foot-stats" class="mono">0 types</span>
+  </footer>
+</div>
+
+<div class="toast-bar" id="toast-bar"></div>
+<script type="module" src="./app.js"></script>
+</body>
+</html>

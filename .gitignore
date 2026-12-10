@@ -1,0 +1,8 @@
+build/
+dist/
+__pycache__/
+*.pyc
+.DS_Store
+node_modules/
+*.wasm
+!tests/fixtures/*.wasm
