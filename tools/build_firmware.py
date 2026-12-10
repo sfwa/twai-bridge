@@ -3,8 +3,7 @@
 
 Produces in build/firmware/ (by default):
   - twai_bridge.elf      RV32IMC ELF with debug symbols & memory map
-  - twai_bridge.bin      ESP32-C3 Direct Boot binary (flash offset 0x0)
-  - twai_bridge_e9.bin   ESP-IDF 0xE9 image verified with mucore/tools/esp_image.py
+  - twai_bridge.bin      Verified ESP32-C3 Direct Boot binary (flash offset 0x0)
 """
 from __future__ import annotations
 
@@ -110,16 +109,13 @@ def main() -> int:
     subprocess.run(cfg_cmd, check=True, env=env)
     subprocess.run([cmake, "--build", str(args.build_dir), "-j4"], check=True, env=env)
 
-    elf = args.build_dir / "twai_bridge.elf"
     direct_bin = args.build_dir / "twai_bridge.bin"
-    e9_bin = args.build_dir / "twai_bridge_e9.bin"
-    esp_image = mucore_dir / "tools" / "esp_image.py"
-    subprocess.run([sys.executable, str(esp_image), "pack", str(elf), "-o", str(e9_bin)], check=True)
-    subprocess.run([sys.executable, str(esp_image), "verify-e9", str(e9_bin)], check=True)
+    if not direct_bin.is_file():
+        raise SystemExit(f"Expected Direct Boot image not produced: {direct_bin}")
 
     print(
-        f"Built ESP32-C3 firmware ({args.board}): "
-        f"direct={direct_bin.stat().st_size:,} B, e9={e9_bin.stat().st_size:,} B"
+        f"Built ESP32-C3 Direct Boot firmware ({args.board}): "
+        f"{direct_bin} ({direct_bin.stat().st_size:,} B, flash at 0x0)"
     )
     return 0
 

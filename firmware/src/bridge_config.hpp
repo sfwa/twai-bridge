@@ -24,6 +24,12 @@ struct BridgeStats {
   uint32_t tx_frames = 0;
   uint32_t bus_errors = 0;
   uint32_t rx_drops = 0;
+  uint32_t wifi_beacons_tx = 0;
+  uint32_t wifi_probe_resp_tx = 0;
+  uint32_t wifi_clients = 0;
+  uint32_t wifi_tx_done = 0;
+  uint32_t wifi_tx_fail = 0;
+  uint32_t wifi_rx_drops = 0;
 };
 
 struct BridgeConfig {

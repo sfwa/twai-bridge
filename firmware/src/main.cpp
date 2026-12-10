@@ -58,6 +58,13 @@ uint64_t g_wifi_reconfig_at_us = 0ULL;
 char g_status_buf[1536]{};
 
 size_t format_current_status(char* out, size_t cap, void*) {
+  const auto& ws = g_wifi_ap.stats();
+  g_stats.wifi_beacons_tx = ws.beacons_tx;
+  g_stats.wifi_probe_resp_tx = ws.probe_resp_tx;
+  g_stats.wifi_clients = static_cast<uint32_t>(g_wifi_ap.authorized_client_count());
+  g_stats.wifi_tx_done = g_wifi_mac.tx_done_count();
+  g_stats.wifi_tx_fail = g_wifi_mac.tx_fail_count();
+  g_stats.wifi_rx_drops = g_wifi_mac.rx_dropped();
   return format_status_json(g_cfg, g_dc_node.active_node_id(),
                             g_dc_node.active_bitrate(),
                             g_dc_node.allocations(),
@@ -235,7 +242,9 @@ void net_and_serial_task() {
     ap_cfg.ssid = g_cfg.wifi_ssid;
     ap_cfg.passphrase = g_cfg.wifi_password;
     ap_cfg.channel = g_cfg.wifi_channel;
+    mucore::platform::watchdog_kick();
     (void)g_wifi_ap.reconfigure(ap_cfg, now);
+    mucore::platform::watchdog_kick();
   }
 
   g_net.poll(now);

@@ -89,7 +89,7 @@ class WifiAp {
     uint8_t tk[16]{};
     bool ptk_installed = false;
     uint64_t tx_pn = 1ULL;
-    uint64_t rx_pn = 0ULL;
+    uint64_t rx_pn[17]{};  // QoS TID 0..15 + non-QoS slot 16
   };
 
   struct EthSlot {

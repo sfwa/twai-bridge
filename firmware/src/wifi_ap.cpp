@@ -2,6 +2,11 @@
 
 #include <cstring>
 
+#if defined(MUCORE_ESP32C3)
+#include "mucore/arch/riscv32/mmio.hpp"
+#include "soc/wdev_reg.h"
+#endif
+
 namespace twai_bridge {
 
 namespace {
@@ -212,11 +217,19 @@ void WifiAp::drop_client(Client& c, bool send_deauth_frame, uint16_t reason) {
 }
 
 void WifiAp::derive_random_bytes(uint8_t* out, size_t n, uint64_t now_us) {
-  // Deterministic-safe + entropy-seeded SHA-1 CTR DRBG (zero heap, no double).
-  uint8_t seed[48]{};
+  // Hardware TRNG (ESP32-C3 WDEV_RND_REG) + SHA-1 CTR DRBG (zero heap).
+  uint8_t seed[56]{};
   std::memcpy(seed, ap_mac_, 6U);
   std::memcpy(seed + 6U, pmk_, 16U);
   store_le64(seed + 22U, now_us);
+  size_t seed_len = 34U;
+#if defined(MUCORE_ESP32C3)
+  for (size_t i = 0U; i < 5U; i++) {
+    const uint32_t r = mucore::mmio::read(WDEV_RND_REG);
+    std::memcpy(seed + 34U + i * 4U, &r, 4U);
+  }
+  seed_len = 54U;
+#endif
   size_t done = 0U;
   while (done < n) {
     const uint32_t ctr = rng_counter_++;
@@ -225,7 +238,7 @@ void WifiAp::derive_random_bytes(uint8_t* out, size_t n, uint64_t now_us) {
     seed[32] = static_cast<uint8_t>((ctr >> 16) & 0xFFU);
     seed[33] = static_cast<uint8_t>((ctr >> 24) & 0xFFU);
     uint8_t digest[20]{};
-    crypto::sha1(seed, 34U, digest);
+    crypto::sha1(seed, seed_len, digest);
     const size_t take = (n - done) < 20U ? (n - done) : 20U;
     std::memcpy(out + done, digest, take);
     done += take;
@@ -287,7 +300,7 @@ void WifiAp::send_beacon(uint64_t now_us) {
   const size_t len = build_beacon_or_probe_body(
       tx_mpdu_buf_, sizeof(tx_mpdu_buf_), kMgmtBeacon, kBcastMac, now_us, true);
   if (len > 0U &&
-      mac_.transmit(tx_mpdu_buf_, len, mucore::hal::WifiTxRate::g_6m, false)) {
+      mac_.transmit(tx_mpdu_buf_, len, mucore::hal::WifiTxRate::b_1m, false)) {
     stats_.beacons_tx++;
   }
   last_beacon_us_ = now_us;
@@ -298,7 +311,7 @@ void WifiAp::send_probe_resp(const uint8_t dst_mac[6], uint64_t now_us) {
       tx_mpdu_buf_, sizeof(tx_mpdu_buf_), kMgmtProbeResp, dst_mac, now_us,
       false);
   if (len > 0U &&
-      mac_.transmit(tx_mpdu_buf_, len, mucore::hal::WifiTxRate::g_6m, true)) {
+      mac_.transmit(tx_mpdu_buf_, len, mucore::hal::WifiTxRate::b_1m, true)) {
     stats_.probe_resp_tx++;
   }
 }
@@ -473,7 +486,7 @@ void WifiAp::handle_eapol(Client& c, const uint8_t* eapol, size_t eapol_len,
     }
     c.ptk_installed = true;
     c.tx_pn = 1ULL;
-    c.rx_pn = 0ULL;
+    std::memset(c.rx_pn, 0, sizeof(c.rx_pn));
     c.state = ClientState::authorized;
     c.last_seen_us = now_us;
     stats_.handshakes_ok++;
@@ -579,7 +592,9 @@ void WifiAp::handle_data(const MacHeader& hdr, const uint8_t* mpdu, size_t len,
     if (!crypto::ccmp_peek_header(mpdu, len, pn, key_id) || key_id != 0U) {
       return;
     }
-    if (pn <= c->rx_pn) {
+    const size_t tid_slot =
+        hdr.is_qos ? static_cast<size_t>(hdr.qos_tid & 0x0FU) : 16U;
+    if (pn <= c->rx_pn[tid_slot]) {
       stats_.replay_drop++;
       return;
     }
@@ -590,7 +605,7 @@ void WifiAp::handle_data(const MacHeader& hdr, const uint8_t* mpdu, size_t len,
       stats_.decrypt_fail++;
       return;
     }
-    c->rx_pn = pn;
+    c->rx_pn[tid_slot] = pn;
     llc_body = llc_scratch_;
     llc_len = pt_len;
   } else {

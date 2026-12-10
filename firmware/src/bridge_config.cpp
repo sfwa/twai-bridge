@@ -385,11 +385,19 @@ size_t format_status_json(const BridgeConfig& cfg, uint8_t active_node_id,
   std::snprintf(
       tmp, sizeof(tmp),
       "],\"stats\":{\"rx_frames\":%lu,\"tx_frames\":%lu,\"bus_errors\":%lu,"
-      "\"rx_drops\":%lu}}",
+      "\"rx_drops\":%lu,\"wifi_beacons_tx\":%lu,\"wifi_probe_resp_tx\":%lu,"
+      "\"wifi_clients\":%lu,\"wifi_tx_done\":%lu,\"wifi_tx_fail\":%lu,"
+      "\"wifi_rx_drops\":%lu}}",
       static_cast<unsigned long>(stats.rx_frames),
       static_cast<unsigned long>(stats.tx_frames),
       static_cast<unsigned long>(stats.bus_errors),
-      static_cast<unsigned long>(stats.rx_drops));
+      static_cast<unsigned long>(stats.rx_drops),
+      static_cast<unsigned long>(stats.wifi_beacons_tx),
+      static_cast<unsigned long>(stats.wifi_probe_resp_tx),
+      static_cast<unsigned long>(stats.wifi_clients),
+      static_cast<unsigned long>(stats.wifi_tx_done),
+      static_cast<unsigned long>(stats.wifi_tx_fail),
+      static_cast<unsigned long>(stats.wifi_rx_drops));
   if (!append_fmt(out, out_cap, pos, tmp)) return 0U;
 
   return pos;
