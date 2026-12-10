@@ -3235,14 +3235,15 @@ async function boot() {
       persistConfigNow();
     }
   });
-  window.addEventListener('pagehide', () => {
+  const handlePageUnload = () => {
     capture.persist();
     persistConfigNow();
-  });
-  window.addEventListener('beforeunload', () => {
-    capture.persist();
-    persistConfigNow();
-  });
+    if (transport && transport.mode !== 'disconnected') {
+      transport.disconnect();
+    }
+  };
+  window.addEventListener('pagehide', handlePageUnload);
+  window.addEventListener('beforeunload', handlePageUnload);
 
   // Restore saved UI configuration from localStorage (or initialize & persist defaults).
   // Bridge hardware settings are always fetched live from the connected device (H7).

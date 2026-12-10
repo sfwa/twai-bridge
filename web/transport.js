@@ -304,6 +304,7 @@ export class BridgeTransport {
     this._serialDecoder = new TextDecoder('utf-8', { fatal: false });
     this._onSerialDisconnect = null;
     this._reconnectTimer = null;
+    this._connectTimer = null;
     this._shouldReconnect = false;
   }
 
@@ -365,8 +366,32 @@ export class BridgeTransport {
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
 
+    // Abort hung CONNECTING handshakes (e.g. dropped SYN over Wi-Fi or reload
+    // race) after 4.5 s instead of letting the browser stall for 30-75 s.
+    clearTimeout(this._connectTimer);
+    this._connectTimer = setTimeout(() => {
+      if (this.ws !== ws || this._connectSeq !== seq) return;
+      if (ws.readyState === WebSocket.CONNECTING) {
+        this.ws = null;
+        try {
+          ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+          ws.close();
+        } catch {}
+        if (this._shouldReconnect) {
+          this.mode = 'connecting';
+          this.onStateChange({ mode: this.mode, host: this.host });
+          this._scheduleReconnect(1000);
+        } else {
+          this.mode = 'disconnected';
+          this.onStateChange({ mode: this.mode, host: this.host });
+        }
+      }
+    }, 4500);
+
     ws.onopen = () => {
       if (this.ws !== ws || this._connectSeq !== seq) return;
+      clearTimeout(this._connectTimer);
+      this._connectTimer = null;
       this._wsErrorToasted = false;
       this.mode = 'connected';
       this.onStateChange({ mode: this.mode, host: this.host, url });
@@ -392,11 +417,13 @@ export class BridgeTransport {
 
     ws.onclose = () => {
       if (this.ws !== ws || this._connectSeq !== seq) return;
+      clearTimeout(this._connectTimer);
+      this._connectTimer = null;
       this.ws = null;
       if (this._shouldReconnect) {
         this.mode = 'connecting';
         this.onStateChange({ mode: this.mode, host: this.host });
-        this._scheduleReconnect();
+        this._scheduleReconnect(1000);
       } else {
         this.mode = 'disconnected';
         this.onStateChange({ mode: this.mode, host: this.host });
@@ -404,10 +431,10 @@ export class BridgeTransport {
     };
   }
 
-  _scheduleReconnect() {
+  _scheduleReconnect(delayMs = 1500) {
     if (!this._shouldReconnect) return;
     clearTimeout(this._reconnectTimer);
-    this._reconnectTimer = setTimeout(() => this._openSocket(), 2000);
+    this._reconnectTimer = setTimeout(() => this._openSocket(), delayMs);
   }
 
   async connectWebSerial(preferredPort = null, preferredDesc = null) {
@@ -556,11 +583,16 @@ export class BridgeTransport {
     this._shouldReconnect = false;
     clearTimeout(this._reconnectTimer);
     this._reconnectTimer = null;
+    clearTimeout(this._connectTimer);
+    this._connectTimer = null;
     if (this.ws) {
       const old = this.ws;
       this.ws = null;
       try {
-        old.close();
+        old.onopen = old.onmessage = old.onerror = old.onclose = null;
+        if (old.readyState === WebSocket.OPEN || old.readyState === WebSocket.CONNECTING) {
+          old.close(1000, 'Client disconnect');
+        }
       } catch {
         // Ignore close errors.
       }

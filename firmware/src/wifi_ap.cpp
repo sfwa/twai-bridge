@@ -995,13 +995,14 @@ void WifiAp::pump_tx(uint64_t now_us) {
 
     size_t pick = kPsQueueDepth;
     Client* pick_client = nullptr;
-    for (size_t i = 0; i < kPsQueueDepth; i++) {
-      if (!ps_q_[i].valid) continue;
+    for (size_t i = 0; i < kPsQueueDepth;) {
+      if (!ps_q_[i].valid) {
+        i++;
+        continue;
+      }
       Client* c = find_client(ps_q_[i].dst_mac);
       if (c == nullptr || c->state != ClientState::authorized) {
         remove_queue_index(i);
-        pick = kPsQueueDepth;
-        i = 0U;
         continue;
       }
       if (!c->ps_sleeping || c->ps_poll_credits > 0U) {
@@ -1009,6 +1010,7 @@ void WifiAp::pump_tx(uint64_t now_us) {
         pick_client = c;
         break;
       }
+      i++;
     }
     if (pick >= kPsQueueDepth || pick_client == nullptr) return;
 

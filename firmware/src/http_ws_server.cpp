@@ -26,7 +26,7 @@ bool HttpWsServer::start(uint16_t port, const uint8_t ap_ip[4],
     tcp_close(pcb);
     return false;
   }
-  struct tcp_pcb* lpcb = tcp_listen_with_backlog(pcb, 6U);
+  struct tcp_pcb* lpcb = tcp_listen_with_backlog(pcb, 8U);
   if (lpcb == nullptr) {
     tcp_close(pcb);
     return false;
@@ -129,6 +129,52 @@ err_t HttpWsServer::on_accept(void* arg, struct tcp_pcb* newpcb, err_t err) {
       break;
     }
   }
+  // If all slots are busy (e.g. rapid browser reloads + speculative HTTP
+  // preconnects), reclaim the least-valuable / stalest slot instead of
+  // RST-ing the incoming connection.
+  if (free_slot == nullptr) {
+    auto pick_oldest = [&](auto pred) -> ConnSlot* {
+      ConnSlot* best = nullptr;
+      for (auto& s : self->slots_) {
+        if (s.pcb != nullptr && pred(s)) {
+          if (best == nullptr || s.idle_ticks > best->idle_ticks ||
+              s.ws_stall_ticks > best->ws_stall_ticks) {
+            best = &s;
+          }
+        }
+      }
+      return best;
+    };
+    ConnSlot* victim =
+        pick_oldest([](const ConnSlot& s) { return s.mode == SlotMode::http_closing; });
+    if (victim == nullptr) {
+      victim = pick_oldest([](const ConnSlot& s) {
+        return s.mode == SlotMode::http_reading && s.rx_len == 0U;
+      });
+    }
+    if (victim == nullptr) {
+      victim = pick_oldest([](const ConnSlot& s) {
+        return s.mode == SlotMode::http_reading;
+      });
+    }
+    if (victim == nullptr) {
+      victim = pick_oldest([](const ConnSlot& s) {
+        return s.mode == SlotMode::websocket &&
+               (s.ws_stall_ticks > 0U || s.ws_ping_sent);
+      });
+    }
+    if (victim == nullptr) {
+      // Allow a reloading browser on the same IP to replace its own oldest WS.
+      victim = pick_oldest([&](const ConnSlot& s) {
+        return s.mode == SlotMode::websocket &&
+               ip_addr_cmp(&s.pcb->remote_ip, &newpcb->remote_ip);
+      });
+    }
+    if (victim != nullptr) {
+      self->close_slot(*victim, true);
+      free_slot = victim;
+    }
+  }
   if (free_slot == nullptr) {
     tcp_abort(newpcb);
     return ERR_ABRT;
@@ -158,7 +204,9 @@ void HttpWsServer::on_err(void* arg, err_t) {
   slot->mode = SlotMode::unused;
   slot->rx_len = 0U;
   slot->asset_offset = 0U;
-  slot->idle_ticks = 0U;
+  if (!slot->ws_ping_sent) {
+    slot->idle_ticks = 0U;
+  }
   slot->ws_stall_ticks = 0U;
   slot->ws_ping_sent = false;
 }
@@ -188,13 +236,13 @@ err_t HttpWsServer::on_poll(void* arg, struct tcp_pcb* tpcb) {
         (void)tcp_output(slot->pcb);
       }
       slot->idle_ticks++;
-      if (slot->idle_ticks >= 20U) {
+      if (slot->idle_ticks >= 6U) {
         srv->close_slot(*slot, true);
       }
     }
   } else if (slot->mode == SlotMode::websocket) {
     // H12 / NET-5 & NET-7: detect stalled readers (queued data making zero ACK
-    // progress for ~5 s) and send periodic Ping keepalives for idle peers.
+    // progress for ~5 s) and probe idle peers with Ping at 6 s, closing at 10 s.
     if (slot->pcb->unacked != nullptr || slot->pcb->unsent != nullptr) {
       slot->ws_stall_ticks++;
       if (slot->ws_stall_ticks >= 10U) {
@@ -205,16 +253,16 @@ err_t HttpWsServer::on_poll(void* arg, struct tcp_pcb* tpcb) {
     }
     if (!srv->active_cb_aborted_ && slot->pcb != nullptr) {
       slot->idle_ticks++;
-      if (slot->idle_ticks == 30U && !slot->ws_ping_sent) {
+      if (slot->idle_ticks == 12U && !slot->ws_ping_sent) {
         slot->ws_ping_sent = true;
         (void)srv->send_ws_frame(*slot, 0x09U, nullptr, 0U, false);
-      } else if (slot->idle_ticks >= 60U) {
+      } else if (slot->idle_ticks >= 20U) {
         srv->close_slot(*slot, true);
       }
     }
   } else {
     slot->idle_ticks++;
-    if (slot->idle_ticks >= 20U) {
+    if (slot->idle_ticks >= 6U) {
       srv->close_slot(*slot, false);
     }
   }
@@ -232,7 +280,9 @@ err_t HttpWsServer::on_sent(void* arg, struct tcp_pcb* tpcb, u16_t) {
   srv->active_cb_pcb_ = tpcb;
   srv->active_cb_aborted_ = false;
 
-  slot->idle_ticks = 0U;
+  if (!slot->ws_ping_sent) {
+    slot->idle_ticks = 0U;
+  }
   slot->ws_stall_ticks = 0U;
   if (slot->mode == SlotMode::http_sending_asset) {
     srv->pump_asset_chunk(*slot);
@@ -513,7 +563,7 @@ void HttpWsServer::handle_http_rx(ConnSlot& slot) {
        std::strcmp(req.path, "/index.html") == 0)) {
     const bool head_only = (req.method == http_ws::HttpMethod::head);
     if (req.if_none_match[0] != '\0' &&
-        std::strcmp(req.if_none_match, TWAI_WEB_INDEX_ETAG) == 0) {
+        std::strstr(req.if_none_match, TWAI_WEB_INDEX_ETAG) != nullptr) {
       char hdr[192];
       const int hlen = std::snprintf(
           hdr, sizeof(hdr),

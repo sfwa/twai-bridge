@@ -18,7 +18,7 @@ namespace twai_bridge {
 
 class HttpWsServer {
  public:
-  static constexpr size_t kMaxConns = 6U;
+  static constexpr size_t kMaxConns = 8U;
   // Cap per-WS-client queued bytes for live CAN broadcasts so a stalled client
   // never exhausts lwIP's global TCP segment pool (H12 / NET-5).
   static constexpr u16_t kWsMaxBufferedBytes = 3072U;

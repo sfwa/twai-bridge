@@ -898,6 +898,56 @@ int main() {
     }
     assert(net.ws_client_count() == 0U);
     std::printf("  PASS  H12/NET-4 stalled WS client capped, HTTP responsive, clean stall abort\n");
+
+    // 10) Rapid page reloads (10 unclosed WS upgrades in a row from same IP):
+    //     on_accept() must reclaim stale same-IP WS slots cleanly instead of
+    //     sending TCP RSTs to the reloaded page!
+    for (int reload = 0; reload < 10; reload++) {
+      const uint16_t rport = static_cast<uint16_t>(45100U + reload);
+      uint32_t rs = 0x40000001U + static_cast<uint32_t>(reload) * 1000U;
+      auto syn_r = build_eth_ipv4_tcp(ap_mac, sta_mac, offered_ip, board::kApIp,
+                                      rport, 80U, rs, 0U, 0x02U, 8192U, nullptr,
+                                      0U, 1460U);
+      assert(sta.send_eth(syn_r.data(), syn_r.size()));
+      const size_t sn = wait_tcp(rx, rport);
+      assert(sn >= 54U);
+      const uint8_t* t = rx + 34U;
+      assert((t[13] & 0x12U) == 0x12U);  // SYN+ACK (no RST)
+      uint32_t ra = ((static_cast<uint32_t>(t[4]) << 24) |
+                     (static_cast<uint32_t>(t[5]) << 16) |
+                     (static_cast<uint32_t>(t[6]) << 8) | t[7]) + 1U;
+      rs++;
+      auto wreq = build_eth_ipv4_tcp(
+          ap_mac, sta_mac, offered_ip, board::kApIp, rport, 80U, rs, ra, 0x18U,
+          8192U, reinterpret_cast<const uint8_t*>(ws_req), std::strlen(ws_req));
+      rs += static_cast<uint32_t>(std::strlen(ws_req));
+      assert(sta.send_eth(wreq.data(), wreq.size()));
+      std::string rresp;
+      for (int iter = 0; iter < 40 && rresp.find("101 Switching Protocols") == std::string::npos;
+           iter++) {
+        pump(1);
+        while (true) {
+          const size_t n = sta.recv_eth(rx, sizeof(rx));
+          if (n == 0U) break;
+          if (n < 54U || rx[12] != 0x08U || rx[13] != 0x00U || rx[23] != 6U) continue;
+          const uint8_t* tcp = rx + 34U;
+          const uint16_t dp =
+              static_cast<uint16_t>((static_cast<uint16_t>(tcp[2]) << 8) | tcp[3]);
+          if (dp != rport) continue;
+          const uint16_t ip_tot =
+              static_cast<uint16_t>((static_cast<uint16_t>(rx[16]) << 8) | rx[17]);
+          const size_t thlen = static_cast<size_t>((tcp[12] >> 4) & 0x0FU) * 4U;
+          const size_t dlen =
+              (ip_tot > 20U + thlen) ? static_cast<size_t>(ip_tot - 20U - thlen) : 0U;
+          if (dlen > 0U) {
+            rresp.append(reinterpret_cast<const char*>(tcp + thlen), dlen);
+          }
+        }
+      }
+      assert(rresp.find("101 Switching Protocols") != std::string::npos);
+    }
+    assert(net.ws_client_count() <= HttpWsServer::kMaxConns);
+    std::printf("  PASS  10 rapid unclosed WS reloads reclaimed cleanly with zero RSTs\n");
   }
 
   std::printf("All end-to-end lwIP DHCP/ARP/ICMP/HTTP/WS integration tests passed!\n");
