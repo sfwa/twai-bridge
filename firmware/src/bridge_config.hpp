@@ -27,9 +27,20 @@ struct BridgeStats {
   uint32_t wifi_beacons_tx = 0;
   uint32_t wifi_probe_resp_tx = 0;
   uint32_t wifi_clients = 0;
+  uint32_t wifi_auth_ok = 0;
+  uint32_t wifi_assoc_ok = 0;
+  uint32_t wifi_hs_ok = 0;
+  uint32_t wifi_hs_fail = 0;
+  uint32_t wifi_data_rx = 0;
+  uint32_t wifi_data_tx = 0;
+  uint32_t wifi_decrypt_fail = 0;
+  uint32_t wifi_replay_drop = 0;
   uint32_t wifi_tx_done = 0;
   uint32_t wifi_tx_fail = 0;
   uint32_t wifi_rx_drops = 0;
+  uint32_t dhcp_rx = 0;
+  uint32_t dhcp_tx = 0;
+  uint32_t dhcp_leases = 0;
 };
 
 struct BridgeConfig {

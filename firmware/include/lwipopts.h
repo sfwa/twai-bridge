@@ -23,6 +23,9 @@
 #define LWIP_TCP 1
 #define LWIP_RAW 0
 #define LWIP_DHCP 0
+// Accept DHCP server requests (src 0.0.0.0 -> UDP port 67) in ip4_input()
+// without pulling in lwIP's DHCP client (enables IP_ACCEPT_LINK_LAYER_ADDRESSING).
+#define LWIP_IP_ACCEPT_UDP_PORT(dst_port) ((dst_port) == PP_NTOHS(67))
 #define LWIP_AUTOIP 0
 #define LWIP_DNS 0
 #define LWIP_SNMP 0

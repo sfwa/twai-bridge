@@ -18,7 +18,7 @@ struct ApConfig {
   const char* passphrase = nullptr;  // nullptr or "" = open AP; 8..63 = WPA2-PSK
   uint8_t channel = 6U;
   uint16_t beacon_interval_tu = 100U;  // 102.4 ms
-  mucore::hal::WifiTxRate data_rate = mucore::hal::WifiTxRate::g_24m;
+  mucore::hal::WifiTxRate data_rate = mucore::hal::WifiTxRate::g_12m;
 };
 
 struct ApStats {
@@ -64,6 +64,7 @@ class WifiAp {
   const uint8_t* mac_addr() const { return ap_mac_; }
   uint8_t channel() const { return channel_; }
   size_t authorized_client_count() const;
+  bool has_authorized_client(const uint8_t mac[6]) const;
   const ApStats& stats() const { return stats_; }
 
  private:
@@ -143,7 +144,7 @@ class WifiAp {
   uint64_t gtk_tx_pn_ = 1ULL;
   uint8_t channel_ = 6U;
   uint16_t beacon_interval_tu_ = 100U;
-  mucore::hal::WifiTxRate data_rate_ = mucore::hal::WifiTxRate::g_24m;
+  mucore::hal::WifiTxRate data_rate_ = mucore::hal::WifiTxRate::g_12m;
 
   uint16_t tx_seq_ = 0U;
   uint32_t rng_counter_ = 1U;

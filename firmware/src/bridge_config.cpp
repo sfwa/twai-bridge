@@ -335,7 +335,7 @@ size_t format_status_json(const BridgeConfig& cfg, uint8_t active_node_id,
                           const BridgeStats& stats, char* out, size_t out_cap) {
   if (out == nullptr || out_cap < 256U) return 0U;
   size_t pos = 0U;
-  char tmp[256];
+  char tmp[512];
 
   std::snprintf(
       tmp, sizeof(tmp),
@@ -386,8 +386,11 @@ size_t format_status_json(const BridgeConfig& cfg, uint8_t active_node_id,
       tmp, sizeof(tmp),
       "],\"stats\":{\"rx_frames\":%lu,\"tx_frames\":%lu,\"bus_errors\":%lu,"
       "\"rx_drops\":%lu,\"wifi_beacons_tx\":%lu,\"wifi_probe_resp_tx\":%lu,"
-      "\"wifi_clients\":%lu,\"wifi_tx_done\":%lu,\"wifi_tx_fail\":%lu,"
-      "\"wifi_rx_drops\":%lu}}",
+      "\"wifi_clients\":%lu,\"wifi_auth_ok\":%lu,\"wifi_assoc_ok\":%lu,"
+      "\"wifi_hs_ok\":%lu,\"wifi_hs_fail\":%lu,\"wifi_data_rx\":%lu,"
+      "\"wifi_data_tx\":%lu,\"wifi_decrypt_fail\":%lu,\"wifi_replay_drop\":%lu,"
+      "\"wifi_tx_done\":%lu,\"wifi_tx_fail\":%lu,\"wifi_rx_drops\":%lu,"
+      "\"dhcp_rx\":%lu,\"dhcp_tx\":%lu,\"dhcp_leases\":%lu}}",
       static_cast<unsigned long>(stats.rx_frames),
       static_cast<unsigned long>(stats.tx_frames),
       static_cast<unsigned long>(stats.bus_errors),
@@ -395,9 +398,20 @@ size_t format_status_json(const BridgeConfig& cfg, uint8_t active_node_id,
       static_cast<unsigned long>(stats.wifi_beacons_tx),
       static_cast<unsigned long>(stats.wifi_probe_resp_tx),
       static_cast<unsigned long>(stats.wifi_clients),
+      static_cast<unsigned long>(stats.wifi_auth_ok),
+      static_cast<unsigned long>(stats.wifi_assoc_ok),
+      static_cast<unsigned long>(stats.wifi_hs_ok),
+      static_cast<unsigned long>(stats.wifi_hs_fail),
+      static_cast<unsigned long>(stats.wifi_data_rx),
+      static_cast<unsigned long>(stats.wifi_data_tx),
+      static_cast<unsigned long>(stats.wifi_decrypt_fail),
+      static_cast<unsigned long>(stats.wifi_replay_drop),
       static_cast<unsigned long>(stats.wifi_tx_done),
       static_cast<unsigned long>(stats.wifi_tx_fail),
-      static_cast<unsigned long>(stats.wifi_rx_drops));
+      static_cast<unsigned long>(stats.wifi_rx_drops),
+      static_cast<unsigned long>(stats.dhcp_rx),
+      static_cast<unsigned long>(stats.dhcp_tx),
+      static_cast<unsigned long>(stats.dhcp_leases));
   if (!append_fmt(out, out_cap, pos, tmp)) return 0U;
 
   return pos;

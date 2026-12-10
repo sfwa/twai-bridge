@@ -62,9 +62,20 @@ size_t format_current_status(char* out, size_t cap, void*) {
   g_stats.wifi_beacons_tx = ws.beacons_tx;
   g_stats.wifi_probe_resp_tx = ws.probe_resp_tx;
   g_stats.wifi_clients = static_cast<uint32_t>(g_wifi_ap.authorized_client_count());
+  g_stats.wifi_auth_ok = ws.auth_ok;
+  g_stats.wifi_assoc_ok = ws.assoc_ok;
+  g_stats.wifi_hs_ok = ws.handshakes_ok;
+  g_stats.wifi_hs_fail = ws.handshakes_fail;
+  g_stats.wifi_data_rx = ws.data_rx;
+  g_stats.wifi_data_tx = ws.data_tx;
+  g_stats.wifi_decrypt_fail = ws.decrypt_fail;
+  g_stats.wifi_replay_drop = ws.replay_drop;
   g_stats.wifi_tx_done = g_wifi_mac.tx_done_count();
   g_stats.wifi_tx_fail = g_wifi_mac.tx_fail_count();
   g_stats.wifi_rx_drops = g_wifi_mac.rx_dropped();
+  g_stats.dhcp_rx = g_net.dhcp_rx_count();
+  g_stats.dhcp_tx = g_net.dhcp_tx_count();
+  g_stats.dhcp_leases = static_cast<uint32_t>(g_net.dhcp_lease_count());
   return format_status_json(g_cfg, g_dc_node.active_node_id(),
                             g_dc_node.active_bitrate(),
                             g_dc_node.allocations(),

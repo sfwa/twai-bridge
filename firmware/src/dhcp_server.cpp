@@ -211,6 +211,9 @@ size_t DhcpServerCore::process_packet(const uint8_t* req, size_t req_len,
   out[2] = 6U;  // MAC len
   std::memcpy(out + 4U, req + 4U, 4U);    // xid
   std::memcpy(out + 10U, req + 10U, 2U);  // flags
+  if (reply_type == kMsgAck) {
+    std::memcpy(out + 12U, req + 12U, 4U);  // ciaddr (renewing clients)
+  }
   if (reply_type != kMsgNak) {
     out[16] = server_ip_[0];
     out[17] = server_ip_[1];
@@ -239,8 +242,31 @@ size_t DhcpServerCore::process_packet(const uint8_t* req, size_t req_len,
         static_cast<uint8_t>((kDefaultLeaseSec >> 8) & 0xFFU),
         static_cast<uint8_t>(kDefaultLeaseSec & 0xFFU),
     };
+    const uint32_t t1_sec = kDefaultLeaseSec / 2U;
+    const uint8_t t1_be[4] = {
+        static_cast<uint8_t>((t1_sec >> 24) & 0xFFU),
+        static_cast<uint8_t>((t1_sec >> 16) & 0xFFU),
+        static_cast<uint8_t>((t1_sec >> 8) & 0xFFU),
+        static_cast<uint8_t>(t1_sec & 0xFFU),
+    };
+    const uint32_t t2_sec = (kDefaultLeaseSec * 7U) / 8U;
+    const uint8_t t2_be[4] = {
+        static_cast<uint8_t>((t2_sec >> 24) & 0xFFU),
+        static_cast<uint8_t>((t2_sec >> 16) & 0xFFU),
+        static_cast<uint8_t>((t2_sec >> 8) & 0xFFU),
+        static_cast<uint8_t>(t2_sec & 0xFFU),
+    };
+    const uint8_t bcast_ip[4] = {
+        static_cast<uint8_t>((server_ip_[0] & netmask_[0]) | ~netmask_[0]),
+        static_cast<uint8_t>((server_ip_[1] & netmask_[1]) | ~netmask_[1]),
+        static_cast<uint8_t>((server_ip_[2] & netmask_[2]) | ~netmask_[2]),
+        static_cast<uint8_t>((server_ip_[3] & netmask_[3]) | ~netmask_[3]),
+    };
     put_opt(kOptLeaseTime, lease_be, 4U);
+    put_opt(58U /* Renewal T1 */, t1_be, 4U);
+    put_opt(59U /* Rebinding T2 */, t2_be, 4U);
     put_opt(kOptSubnetMask, netmask_, 4U);
+    put_opt(28U /* Broadcast Address */, bcast_ip, 4U);
     put_opt(kOptRouter, server_ip_, 4U);
     put_opt(kOptDns, server_ip_, 4U);
   }

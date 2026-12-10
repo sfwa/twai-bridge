@@ -27,6 +27,19 @@ err_t NetStack::netif_linkoutput_cb(struct netif* nif, struct pbuf* p) {
   return self->ap_->send_eth(self->eth_scratch_, n) ? ERR_OK : ERR_WOULDBLOCK;
 }
 
+err_t NetStack::netif_output_cb(struct netif* nif, struct pbuf* p,
+                                const ip4_addr_t* ipaddr) {
+  auto* self = static_cast<NetStack*>(nif->state);
+  if (self != nullptr && self->has_tx_dst_mac_override_) {
+    struct eth_addr dst{};
+    std::memcpy(dst.addr, self->tx_dst_mac_override_, 6U);
+    return ethernet_output(
+        nif, p, reinterpret_cast<const struct eth_addr*>(nif->hwaddr), &dst,
+        ETHTYPE_IP);
+  }
+  return etharp_output(nif, p, ipaddr);
+}
+
 err_t NetStack::netif_init_cb(struct netif* nif) {
   auto* self = static_cast<NetStack*>(nif->state);
   nif->name[0] = 't';
@@ -38,7 +51,7 @@ err_t NetStack::netif_init_cb(struct netif* nif) {
   }
   nif->flags = NETIF_FLAG_BROADCAST | NETIF_FLAG_ETHARP | NETIF_FLAG_IGMP |
                NETIF_FLAG_LINK_UP;
-  nif->output = etharp_output;
+  nif->output = netif_output_cb;
   nif->linkoutput = netif_linkoutput_cb;
   nif->igmp_mac_filter = netif_igmp_mac_filter;
   return ERR_OK;
@@ -52,6 +65,8 @@ void NetStack::on_dhcp_udp_recv(void* arg, struct udp_pcb* pcb, struct pbuf* p,
     pbuf_free(p);
     return;
   }
+
+  self->dhcp_rx_count_++;
 
   uint8_t req[576]{};
   const u16_t take = p->tot_len < sizeof(req) ? p->tot_len
@@ -68,7 +83,37 @@ void NetStack::on_dhcp_udp_recv(void* arg, struct udp_pcb* pcb, struct pbuf* p,
       pbuf_alloc(PBUF_TRANSPORT, static_cast<u16_t>(rlen), PBUF_RAM);
   if (out_p == nullptr) return;
   std::memcpy(out_p->payload, self->dhcp_reply_buf_, rlen);
-  (void)udp_sendto_if(pcb, out_p, IP_ADDR_BROADCAST, 68U, &self->netif_);
+
+  // RFC 2131 §4.1 reply addressing:
+  //   - DHCPNAK or client Broadcast flag (0x8000): L2+L3 broadcast.
+  //   - Otherwise (DHCPOFFER/DHCPACK with broadcast bit clear): unicast L2 to
+  //     chaddr (PTK + 802.11 ACK) and L3 to ciaddr (if renewing) or yiaddr.
+  const uint8_t reply_type = (rlen > 242U) ? self->dhcp_reply_buf_[242] : 0U;
+  const bool bcast_flag = (copied >= 12U) && ((req[10] & 0x80U) != 0U);
+  const uint8_t* chaddr = self->dhcp_reply_buf_ + 28U;
+  const bool can_unicast =
+      (reply_type != 6U /* NAK */) && !bcast_flag && self->ap_ != nullptr &&
+      self->ap_->has_authorized_client(chaddr);
+
+  err_t send_err = ERR_OK;
+  if (can_unicast) {
+    const bool has_ciaddr =
+        (copied >= 16U) &&
+        (req[12] != 0U || req[13] != 0U || req[14] != 0U || req[15] != 0U);
+    const uint8_t* dst4 = has_ciaddr ? (req + 12U) : (self->dhcp_reply_buf_ + 16U);
+    ip_addr_t dst_ip{};
+    IP_ADDR4(&dst_ip, dst4[0], dst4[1], dst4[2], dst4[3]);
+
+    std::memcpy(self->tx_dst_mac_override_, chaddr, 6U);
+    self->has_tx_dst_mac_override_ = true;
+    send_err = udp_sendto_if(pcb, out_p, &dst_ip, 68U, &self->netif_);
+    self->has_tx_dst_mac_override_ = false;
+  } else {
+    send_err = udp_sendto_if(pcb, out_p, IP_ADDR_BROADCAST, 68U, &self->netif_);
+  }
+  if (send_err == ERR_OK) {
+    self->dhcp_tx_count_++;
+  }
   pbuf_free(out_p);
 }
 
@@ -128,7 +173,7 @@ void NetStack::poll(uint64_t now_us) {
   ap_->poll(now_us);
 
   // Drain received Ethernet II frames from WifiAp into lwIP.
-  for (int i = 0; i < 6; i++) {
+  for (int i = 0; i < static_cast<int>(WifiAp::kEthRxQueueDepth); i++) {
     const size_t n = ap_->recv_eth(eth_scratch_, sizeof(eth_scratch_));
     if (n == 0U) break;
     struct pbuf* p = pbuf_alloc(PBUF_RAW, static_cast<u16_t>(n), PBUF_POOL);

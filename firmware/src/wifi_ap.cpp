@@ -164,6 +164,16 @@ size_t WifiAp::authorized_client_count() const {
   return n;
 }
 
+bool WifiAp::has_authorized_client(const uint8_t mac[6]) const {
+  if (mac == nullptr) return false;
+  for (const auto& c : clients_) {
+    if (c.state == ClientState::authorized && mac_equal(c.mac, mac)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 WifiAp::Client* WifiAp::find_client(const uint8_t mac[6]) {
   for (auto& c : clients_) {
     if (c.state != ClientState::unused && mac_equal(c.mac, mac)) {
@@ -573,14 +583,16 @@ void WifiAp::handle_mgmt(const MacHeader& hdr, const uint8_t* mpdu, size_t len,
 
 void WifiAp::handle_data(const MacHeader& hdr, const uint8_t* mpdu, size_t len,
                          uint64_t now_us) {
-  // Ignore Null Data frames (subtype bit 2 set) or non-ToDS frames.
-  if ((hdr.subtype & 0x04U) != 0U) return;
   if (!hdr.to_ds || hdr.from_ds) return;
   if (!mac_equal(hdr.addr1, ap_mac_)) return;
 
   Client* c = find_client(hdr.addr2);
   if (c == nullptr || c->state == ClientState::unused) return;
   c->last_seen_us = now_us;
+
+  // Ignore Null Data / QoS Null keepalive frames (subtype bit 2 set) after
+  // refreshing client activity timestamp.
+  if ((hdr.subtype & 0x04U) != 0U) return;
 
   const uint8_t* llc_body = nullptr;
   size_t llc_len = 0U;
