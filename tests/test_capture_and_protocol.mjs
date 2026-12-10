@@ -45,11 +45,18 @@ import {
 } from '../web/protocol.js';
 import {
   CobsStreamDecoder,
+  DEFAULT_BRIDGE_IP,
   SERIAL_FRAME_CAN_ENV,
   SERIAL_FRAME_JSON,
+  TARGET_DEMO,
+  TARGET_SERIAL_PICK,
+  buildConnectionTargetOptions,
   cobsDecode,
   cobsEncode,
+  describeSerialPortInfo,
   packSerialFrame,
+  parseConnectionTarget,
+  recordRecentTarget,
 } from '../web/transport.js';
 import {
   DroneCanWasm,
@@ -290,7 +297,14 @@ await test('plotter axis scale resolution supports auto, fixed, rolling negative
 await test('config_store persists UI and bridge configuration to localStorage and round-trips JSON export/import', () => {
   const storage = new MemoryStorage();
   const sample = {
-    connection: { bridgeHost: '192.168.4.1', localNodeId: 120 },
+    connection: {
+      bridgeHost: '192.168.4.1',
+      localNodeId: 120,
+      recentTargets: [
+        { value: '192.168.4.1', label: '192.168.4.1', kind: 'ws', lastUsed: 1700000000000 },
+        { value: 'serial:303a:1001', label: 'USB Serial (ESP32-C3 303A:1001)', kind: 'serial', lastUsed: 1699999999000 },
+      ],
+    },
     bridge: {
       node_mode: 'static',
       static_node_id: 99,
@@ -327,6 +341,8 @@ await test('config_store persists UI and bridge configuration to localStorage an
   assert.equal(loaded.format, CONFIG_FORMAT);
   assert.equal(loaded.connection.bridgeHost, '192.168.4.1');
   assert.equal(loaded.connection.localNodeId, 120);
+  assert.equal(loaded.connection.recentTargets.length, 2);
+  assert.equal(loaded.connection.recentTargets[1].kind, 'serial');
   assert.equal(loaded.bridge.node_mode, 'static');
   assert.equal(loaded.bridge.can_bitrate, 500000);
   assert.equal(loaded.ui.activeTab, 'plotter');
@@ -487,10 +503,56 @@ await test('COBS WebSerial framing round-trips zero-heavy binary envelopes and J
   assert.deepEqual(received[1].p, envBytes);
 });
 
+await test('connection target parser, serial descriptors, recent history, and autocomplete option builder work cleanly', () => {
+  assert.deepEqual(parseConnectionTarget('demo'), { kind: 'demo', value: TARGET_DEMO });
+  assert.deepEqual(parseConnectionTarget('Demo Bus'), { kind: 'demo', value: TARGET_DEMO });
+  assert.deepEqual(parseConnectionTarget('serial:pick'), { kind: 'serial', portKey: null, value: TARGET_SERIAL_PICK });
+  assert.deepEqual(parseConnectionTarget('USB Serial device…'), { kind: 'serial', portKey: null, value: TARGET_SERIAL_PICK });
+  assert.deepEqual(parseConnectionTarget('serial:303a:1001'), { kind: 'serial', portKey: 'serial:303a:1001', value: 'serial:303a:1001' });
+  assert.deepEqual(parseConnectionTarget('ws://10.65.82.1:80/'), { kind: 'ws', host: '10.65.82.1:80', value: '10.65.82.1:80' });
+
+  const esp0 = describeSerialPortInfo({ usbVendorId: 0x303A, usbProductId: 0x1001 }, 0);
+  assert.equal(esp0.key, 'serial:303a:1001');
+  assert.equal(esp0.label, 'USB Serial (ESP32-C3 303A:1001)');
+  const esp1 = describeSerialPortInfo({ usbVendorId: 0x303A, usbProductId: 0x1001 }, 1);
+  assert.equal(esp1.key, 'serial:303a:1001#2');
+
+  let recents = [];
+  recents = recordRecentTarget(recents, { value: '192.168.1.50:8080', kind: 'ws', lastUsed: 1 });
+  recents = recordRecentTarget(recents, { value: esp0.key, label: esp0.label, kind: 'serial', lastUsed: 2 });
+  recents = recordRecentTarget(recents, { value: TARGET_DEMO, kind: 'demo', lastUsed: 3 }); // ignored
+  recents = recordRecentTarget(recents, { value: '192.168.1.50:8080', kind: 'ws', lastUsed: 4 }); // promoted to front
+  assert.equal(recents.length, 2);
+  assert.equal(recents[0].value, '192.168.1.50:8080');
+  assert.equal(recents[1].value, 'serial:303a:1001');
+
+  const opts = buildConnectionTargetOptions({
+    defaultHost: DEFAULT_BRIDGE_IP,
+    pageHost: '127.0.0.1:18080',
+    grantedSerialPorts: [esp0],
+    recentTargets: recents,
+  });
+  const vals = opts.map((o) => o.value);
+  assert.deepEqual(vals, [
+    '127.0.0.1:18080',
+    '10.65.82.1',
+    'serial:303a:1001',
+    'serial:pick',
+    '192.168.1.50:8080',
+    'demo',
+  ]);
+});
+
 await test('bundled dist/index.html inline JS parses cleanly, has zero native selects, and embeds valid WASM archive', async () => {
   const html = fs.readFileSync(path.join(ROOT, 'dist', 'index.html'), 'utf8');
   assert.ok(html.includes('window.__TWAI_WASM_B64__='));
   assert.ok(html.includes('#FF8000'));
+  assert.ok(html.includes('id="conn-target-combo"'));
+  assert.ok(html.includes('id="btn-connect"'));
+  assert.ok(!html.includes('id="conn-pill"'), 'connected status pill should be removed');
+  assert.ok(!html.includes('id="btn-serial"'), 'separate USB Serial button should be removed');
+  assert.ok(!html.includes('id="btn-demo"'), 'separate Demo Bus button should be removed');
+  assert.ok(!html.includes('id="btn-disconnect"'), 'separate Disconnect button should be removed');
   assert.ok(html.includes('id="cap-max-frames"'));
   assert.ok(html.includes('id="meta-util-1m"'));
   assert.ok(html.includes('id="meta-util-2m"'));

@@ -12,8 +12,164 @@
 import { DemoBusSimulator } from './protocol.js';
 
 export const DEFAULT_BRIDGE_IP = '10.65.82.1';
+export const TARGET_DEMO = 'demo';
+export const TARGET_SERIAL_PICK = 'serial:pick';
 export const SERIAL_FRAME_JSON = 0x01;
 export const SERIAL_FRAME_CAN_ENV = 0x02;
+
+const KNOWN_USB_VENDORS = {
+  0x303A: 'ESP32',
+  0x10C4: 'CP210x',
+  0x1A86: 'CH340',
+  0x0403: 'FTDI',
+  0x2341: 'Arduino',
+  0x2E8A: 'RP2040',
+};
+
+export function describeSerialPortInfo(info, occurrenceIndex = 0) {
+  const vid = Number(info?.usbVendorId);
+  const pid = Number(info?.usbProductId);
+  const hasIds = Number.isInteger(vid) && vid > 0 && Number.isInteger(pid) && pid > 0;
+  if (hasIds) {
+    const vidHex = vid.toString(16).toUpperCase().padStart(4, '0');
+    const pidHex = pid.toString(16).toUpperCase().padStart(4, '0');
+    const baseKey = `serial:${vidHex.toLowerCase()}:${pidHex.toLowerCase()}`;
+    const key = occurrenceIndex > 0 ? `${baseKey}#${occurrenceIndex + 1}` : baseKey;
+    let name = KNOWN_USB_VENDORS[vid] || 'USB';
+    if (vid === 0x303A && pid === 0x1001) name = 'ESP32-C3';
+    const suffix = occurrenceIndex > 0 ? ` #${occurrenceIndex + 1}` : '';
+    const label = `USB Serial (${name} ${vidHex}:${pidHex}${suffix})`;
+    return { key, label, vid, pid };
+  }
+  const suffix = occurrenceIndex > 0 ? ` #${occurrenceIndex + 1}` : '';
+  return {
+    key: `serial:port#${occurrenceIndex + 1}`,
+    label: `USB Serial Port${suffix}`,
+    vid: null,
+    pid: null,
+  };
+}
+
+export function cleanHostSpec(raw) {
+  return String(raw || '')
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/^wss?:\/\//i, '')
+    .replace(/\/+$/, '');
+}
+
+export function parseConnectionTarget(raw) {
+  const s = String(raw || '').trim();
+  if (!s) {
+    const host = defaultBridgeHost();
+    return { kind: 'ws', host, value: host };
+  }
+  if (s === TARGET_DEMO || /^demo(\s+bus)?$/i.test(s)) {
+    return { kind: 'demo', value: TARGET_DEMO };
+  }
+  if (s === TARGET_SERIAL_PICK || s === 'serial' || /^usb\s*serial(\s+device)?(?:\.{0,3}|\u2026)?$/i.test(s)) {
+    return { kind: 'serial', portKey: null, value: TARGET_SERIAL_PICK };
+  }
+  if (s.startsWith('serial:')) {
+    return { kind: 'serial', portKey: s, value: s };
+  }
+  const host = cleanHostSpec(s);
+  return { kind: 'ws', host: host || defaultBridgeHost(), value: host || defaultBridgeHost() };
+}
+
+export function recordRecentTarget(list, entry, maxItems = 8) {
+  if (!entry || !entry.value) return Array.isArray(list) ? list.slice(0, maxItems) : [];
+  const kind = entry.kind === 'serial' ? 'serial' : 'ws';
+  const value = kind === 'ws' ? cleanHostSpec(entry.value) : String(entry.value).trim();
+  if (!value || value === TARGET_DEMO || value === TARGET_SERIAL_PICK) {
+    return Array.isArray(list) ? list.slice(0, maxItems) : [];
+  }
+  const label = String(entry.label || value).trim();
+  const next = [{ value, label, kind, lastUsed: Number(entry.lastUsed) || Date.now() }];
+  for (const item of (Array.isArray(list) ? list : [])) {
+    if (!item || item.value === value) continue;
+    next.push(item);
+    if (next.length >= maxItems) break;
+  }
+  return next;
+}
+
+export function buildConnectionTargetOptions({
+  defaultHost = DEFAULT_BRIDGE_IP,
+  pageHost = '',
+  grantedSerialPorts = [],
+  recentTargets = [],
+} = {}) {
+  const opts = [];
+  const seen = new Set();
+  const add = (opt) => {
+    if (!opt || !opt.value || seen.has(opt.value)) return;
+    seen.add(opt.value);
+    opts.push(opt);
+  };
+
+  const cleanPage = cleanHostSpec(pageHost);
+  const cleanDef = cleanHostSpec(defaultHost) || DEFAULT_BRIDGE_IP;
+
+  if (cleanPage && cleanPage !== cleanDef) {
+    add({
+      value: cleanPage,
+      label: cleanPage,
+      sublabel: 'Current page host',
+      badge: 'LOCAL',
+      searchText: `${cleanPage} local host ip websocket`,
+    });
+  }
+
+  add({
+    value: cleanDef,
+    label: cleanDef,
+    sublabel: 'Default bridge AP (port 80)',
+    badge: 'DEFAULT',
+    searchText: `${cleanDef} default ap ip port 80 wifi websocket`,
+  });
+
+  for (const sp of (Array.isArray(grantedSerialPorts) ? grantedSerialPorts : [])) {
+    if (!sp || !sp.key) continue;
+    add({
+      value: sp.key,
+      label: sp.label || sp.key,
+      sublabel: 'Authorized USB Serial port',
+      badge: 'SERIAL',
+      searchText: `${sp.key} ${sp.label || ''} usb serial jtag com tty`,
+    });
+  }
+
+  add({
+    value: TARGET_SERIAL_PICK,
+    label: 'USB Serial device…',
+    sublabel: 'Choose ESP32-C3 / USB serial port',
+    badge: 'SERIAL',
+    searchText: 'usb serial device port jtag com tty esp32',
+  });
+
+  for (const rec of (Array.isArray(recentTargets) ? recentTargets : [])) {
+    if (!rec || !rec.value || rec.value === TARGET_DEMO || rec.value === TARGET_SERIAL_PICK) continue;
+    const isSer = rec.kind === 'serial' || String(rec.value).startsWith('serial:');
+    add({
+      value: rec.value,
+      label: rec.label || rec.value,
+      sublabel: isSer ? 'Recent USB Serial device' : 'Recent bridge IP/port',
+      badge: 'RECENT',
+      searchText: `${rec.value} ${rec.label || ''} recent ${isSer ? 'usb serial' : 'ip port ws'}`,
+    });
+  }
+
+  add({
+    value: TARGET_DEMO,
+    label: 'Demo Bus',
+    sublabel: 'In-browser simulated DroneCAN bus (WASM)',
+    badge: 'DEMO',
+    searchText: 'demo bus simulator offline wasm virtual',
+  });
+
+  return opts;
+}
 
 export function cobsEncode(input) {
   const src = input instanceof Uint8Array ? input : new Uint8Array(input);
@@ -178,7 +334,7 @@ export class BridgeTransport {
     if (isHttps && isPlainIp) {
       this.onError(
         `HTTPS pages cannot open insecure ws://${this.host}/ws (browser Mixed Content policy). ` +
-        `Click "USB Serial" here, or open http://${this.host}/ directly over Wi-Fi.`
+        `Select "USB Serial device…" in the connection menu and click Connect, or open http://${this.host}/ directly over Wi-Fi.`
       );
       return;
     }
@@ -245,32 +401,48 @@ export class BridgeTransport {
     this._reconnectTimer = setTimeout(() => this._openSocket(), 2000);
   }
 
-  async connectWebSerial() {
+  async connectWebSerial(preferredPort = null, preferredDesc = null) {
     if (typeof navigator === 'undefined' || !('serial' in navigator)) {
       this.onError('WebSerial is not supported in this browser (use Chrome or Edge over HTTPS or localhost)');
       return false;
     }
     this.disconnect();
-    let port;
-    try {
-      port = await navigator.serial.requestPort({
-        filters: [
-          { usbVendorId: 0x303A }, // Espressif Systems (ESP32-C3 USB Serial/JTAG)
-        ],
-      });
-    } catch (err) {
-      // Retry without vendor filter if user needs a generic USB-UART adapter or canceled
-      if (err && err.name === 'NotFoundError') return false;
+    let port = preferredPort || null;
+    if (!port) {
       try {
-        port = await navigator.serial.requestPort();
-      } catch {
-        return false;
+        port = await navigator.serial.requestPort({
+          filters: [
+            { usbVendorId: 0x303A }, // Espressif Systems (ESP32-C3 USB Serial/JTAG)
+          ],
+        });
+      } catch (err) {
+        // Retry without vendor filter if user needs a generic USB-UART adapter or canceled
+        if (err && err.name === 'NotFoundError') return false;
+        try {
+          port = await navigator.serial.requestPort();
+        } catch {
+          return false;
+        }
       }
     }
+
+    const desc = preferredDesc || describeSerialPortInfo(port.getInfo ? port.getInfo() : {}, 0);
+    this.host = desc.key;
+    this.mode = 'connecting';
+    this.onStateChange({ mode: this.mode, host: desc.key, label: desc.label });
+
     try {
       await port.open({ baudRate: 115200, bufferSize: 16384 });
     } catch (err) {
+      this.mode = 'disconnected';
+      this.onStateChange({ mode: this.mode, host: desc.key, label: desc.label });
       this.onError(`Failed to open USB Serial port: ${err.message}`);
+      return false;
+    }
+
+    if (this.mode !== 'connecting') {
+      // Cancelled while port.open() was pending.
+      try { await port.close(); } catch {}
       return false;
     }
 
@@ -279,7 +451,7 @@ export class BridgeTransport {
     this.serialReader = port.readable ? port.readable.getReader() : null;
     this._serialWriteQueue = Promise.resolve();
     this.mode = 'serial';
-    this.onStateChange({ mode: this.mode, host: 'usb-serial' });
+    this.onStateChange({ mode: this.mode, host: desc.key, label: desc.label, port });
 
     this._onSerialDisconnect = () => {
       if (this.serialPort === port) {
@@ -336,8 +508,9 @@ export class BridgeTransport {
   startDemo() {
     this.disconnect();
     this.demo = new DemoBusSimulator(this.wasm, (frame) => this.onFrame(frame));
+    this.host = TARGET_DEMO;
     this.mode = 'demo';
-    this.onStateChange({ mode: this.mode, host: 'demo-bus' });
+    this.onStateChange({ mode: this.mode, host: TARGET_DEMO, label: 'Demo Bus' });
     this.onStatus(this.demo.getStatusPayload());
     this.demo.start();
   }

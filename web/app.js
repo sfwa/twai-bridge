@@ -37,7 +37,18 @@ import {
   bytesToUtf8,
   formatUptime,
 } from './protocol.js';
-import { BridgeTransport, defaultBridgeHost, isHostedHttpsOrigin } from './transport.js';
+import {
+  BridgeTransport,
+  DEFAULT_BRIDGE_IP,
+  TARGET_DEMO,
+  TARGET_SERIAL_PICK,
+  buildConnectionTargetOptions,
+  defaultBridgeHost,
+  describeSerialPortInfo,
+  isHostedHttpsOrigin,
+  parseConnectionTarget,
+  recordRecentTarget,
+} from './transport.js';
 import {
   DroneCanWasm,
   TRANSFER_MESSAGE,
@@ -276,6 +287,8 @@ async function boot() {
   const state = {
     localNodeId: 127,
     connMode: 'disconnected',
+    recentTargets: [],
+    grantedSerialPorts: [],
     bridgeStatus: null,
     activeTab: 'monitor',
     monPaused: false,
@@ -327,6 +340,7 @@ async function boot() {
 
   let transport;
   let proto;
+  let connTargetCombo = null;
 
   const sendTransfer = ({
     type,
@@ -911,7 +925,7 @@ async function boot() {
 
   /* ---- UI Helpers ---- */
 
-  function updateConnectionUI({ mode, host }) {
+  function updateConnectionUI({ mode, host, label }) {
     const prevMode = state.connMode;
     state.connMode = mode;
     const isLive = mode === 'connected' || mode === 'serial' || mode === 'demo';
@@ -922,19 +936,52 @@ async function boot() {
       busUtil.setActive(false);
     }
 
-    const pill = $('conn-pill');
-    const labels = {
-      disconnected: ['disconnected', 'pill-skip'],
-      connecting: ['connecting…', 'pill-warn'],
-      connected: [`ws://${host}`, 'pill-pass'],
-      serial: ['usb serial', 'pill-pass'],
-      demo: ['demo bus', 'pill-accent'],
-      offline: ['offline', 'pill-info'],
-    };
-    const [text, cls] = labels[mode] || [mode, 'pill-skip'];
-    pill.textContent = text;
-    pill.className = `pill ${cls}`;
-    $('btn-disconnect').disabled = mode === 'disconnected';
+    if (mode === 'connected' && host) {
+      state.recentTargets = recordRecentTarget(state.recentTargets, {
+        value: host,
+        label: host,
+        kind: 'ws',
+      });
+      if (connTargetCombo) {
+        connTargetCombo.setValue(host, { silent: true });
+        connTargetCombo.refresh();
+      }
+      scheduleConfigSave();
+    } else if (mode === 'serial' && host) {
+      state.recentTargets = recordRecentTarget(state.recentTargets, {
+        value: host,
+        label: label || host,
+        kind: 'serial',
+      });
+      refreshGrantedSerialPorts();
+      if (connTargetCombo) {
+        connTargetCombo.setValue(host, { silent: true });
+        connTargetCombo.refresh();
+      }
+      scheduleConfigSave();
+    } else if (mode === 'demo' && connTargetCombo) {
+      connTargetCombo.setValue(TARGET_DEMO, { silent: true });
+    }
+
+    const btn = $('btn-connect');
+    if (btn) {
+      if (mode === 'connecting') {
+        btn.textContent = 'Connecting…';
+        btn.className = 'btn btn-sm btn-connecting';
+        btn.title = 'Connecting — click to cancel';
+      } else if (isLive) {
+        btn.textContent = 'Disconnect';
+        btn.className = 'btn btn-sm btn-disconnect';
+        btn.title = `Connected (${label || host || mode}) — click to disconnect`;
+      } else {
+        btn.textContent = 'Connect';
+        btn.className = 'btn btn-primary btn-sm';
+        btn.title = 'Connect to selected bridge IP/port, USB serial device, or Demo Bus';
+      }
+    }
+    if (connTargetCombo) {
+      connTargetCombo.setDisabled(mode === 'connecting' || isLive);
+    }
   }
 
   function syncBridgeStatusUI(st) {
@@ -1062,7 +1109,7 @@ async function boot() {
           `<td><span class="dt-badge" style="${dtidBadgeStyle(f.idInfo.dtid)}">${esc(f.typeName)}${kindTag}</span></td>` +
           '</tr>';
       }).join('');
-      tbody.innerHTML = rows || '<tr><td colspan="9" class="muted" style="text-align:center;padding:20px">No CAN frames yet. Connect to a bridge or click <strong>Demo Bus</strong>.</td></tr>';
+      tbody.innerHTML = rows || '<tr><td colspan="9" class="muted" style="text-align:center;padding:20px">No CAN frames yet. Select a bridge IP, USB Serial device, or Demo Bus above and click <strong>Connect</strong>.</td></tr>';
     } else {
       thead.innerHTML = '<tr><th>Dir</th><th>Time</th><th>Kind</th><th>Pri</th><th>Src→Dst</th><th>TID</th><th>Len</th><th>Data Type</th><th>Decoded Summary</th></tr>';
       const filtered = state.transfers.filter((x) => matchesMonitorFilter(x, flt, true));
@@ -1779,8 +1826,9 @@ async function boot() {
   function collectCurrentConfig() {
     return {
       connection: {
-        bridgeHost: $('bridge-host').value.trim(),
+        bridgeHost: connTargetCombo ? connTargetCombo.getValue().trim() : defaultBridgeHost(),
         localNodeId: state.localNodeId,
+        recentTargets: state.recentTargets.slice(0, 8),
       },
       bridge: {
         node_mode: cfgNodeModeCombo.getValue() || 'allocator',
@@ -1915,8 +1963,14 @@ async function boot() {
     suppressConfigSave = true;
     try {
       // Connection
-      if (cfg.connection.bridgeHost) {
-        $('bridge-host').value = cfg.connection.bridgeHost;
+      state.recentTargets = Array.isArray(cfg.connection.recentTargets)
+        ? cfg.connection.recentTargets.slice(0, 8)
+        : [];
+      if (connTargetCombo) {
+        if (cfg.connection.bridgeHost) {
+          connTargetCombo.setValue(cfg.connection.bridgeHost, { silent: true });
+        }
+        connTargetCombo.refresh();
       }
       state.localNodeId = cfg.connection.localNodeId;
       $('gui-node-id').value = String(state.localNodeId);
@@ -2062,21 +2116,97 @@ async function boot() {
 
   /* ---- Wire Event Listeners ---- */
 
-  $('bridge-host').value = defaultBridgeHost();
-  $('bridge-host').addEventListener('change', () => scheduleConfigSave());
+  async function refreshGrantedSerialPorts() {
+    if (typeof navigator === 'undefined' || !('serial' in navigator) || typeof navigator.serial.getPorts !== 'function') {
+      return;
+    }
+    try {
+      const ports = await navigator.serial.getPorts();
+      const counts = new Map();
+      const list = [];
+      for (const p of ports) {
+        const info = typeof p.getInfo === 'function' ? p.getInfo() : {};
+        const base = describeSerialPortInfo(info, 0);
+        const seenCount = counts.get(base.key) || 0;
+        counts.set(base.key, seenCount + 1);
+        const desc = describeSerialPortInfo(info, seenCount);
+        list.push({ ...desc, port: p });
+      }
+      state.grantedSerialPorts = list;
+      if (connTargetCombo) connTargetCombo.refresh();
+    } catch {
+      // Ignore WebSerial enumeration failures.
+    }
+  }
+
+  function connectSelectedTarget() {
+    const raw = connTargetCombo ? connTargetCombo.getValue() : defaultBridgeHost();
+    const target = parseConnectionTarget(raw);
+    scheduleConfigSave();
+    if (target.kind === 'demo') {
+      if (connTargetCombo) connTargetCombo.setValue(TARGET_DEMO, { silent: true });
+      transport.startDemo();
+      toast('Demo DroneCAN bus running in WASM (nodes #18, #42, #51)', 'ok');
+      return;
+    }
+    if (target.kind === 'serial') {
+      const match = target.portKey
+        ? state.grantedSerialPorts.find((p) => p.key === target.portKey)
+        : null;
+      const recentRec = target.portKey
+        ? state.recentTargets.find((r) => r.value === target.portKey)
+        : null;
+      const preferredDesc = match
+        ? { key: match.key, label: match.label }
+        : (recentRec ? { key: recentRec.value, label: recentRec.label } : null);
+      transport.connectWebSerial(match ? match.port : null, preferredDesc);
+      return;
+    }
+    if (connTargetCombo) connTargetCombo.setValue(target.host, { silent: true });
+    transport.connectWebSocket(target.host);
+  }
+
+  connTargetCombo = new SearchCombobox($('conn-target-combo'), {
+    mode: 'single',
+    strict: false,
+    displayLabel: true,
+    selectOnFocus: true,
+    placeholder: '10.65.82.1, serial, or Demo Bus',
+    ariaLabel: 'Bridge connection target (IP/port, USB serial, or Demo Bus)',
+    initialValue: defaultBridgeHost(),
+    getOptions: () => buildConnectionTargetOptions({
+      defaultHost: DEFAULT_BRIDGE_IP,
+      pageHost: window.location.protocol === 'http:' ? window.location.host : '',
+      grantedSerialPorts: state.grantedSerialPorts,
+      recentTargets: state.recentTargets,
+    }),
+    onOpen: () => { refreshGrantedSerialPorts(); },
+    onChange: () => scheduleConfigSave(),
+    onSubmit: () => {
+      if (transport.mode === 'disconnected' || transport.mode === 'offline') {
+        connectSelectedTarget();
+      }
+    },
+  });
+
+  if (typeof navigator !== 'undefined' && 'serial' in navigator && typeof navigator.serial.addEventListener === 'function') {
+    navigator.serial.addEventListener('connect', () => refreshGrantedSerialPorts());
+    navigator.serial.addEventListener('disconnect', () => refreshGrantedSerialPorts());
+  }
+  refreshGrantedSerialPorts();
 
   $('btn-connect').addEventListener('click', () => {
-    scheduleConfigSave();
-    transport.connectWebSocket($('bridge-host').value);
+    if (
+      transport.mode === 'connected' ||
+      transport.mode === 'serial' ||
+      transport.mode === 'demo' ||
+      transport.mode === 'connecting'
+    ) {
+      transport.disconnect();
+    } else {
+      connectSelectedTarget();
+    }
   });
-  $('btn-serial').addEventListener('click', () => {
-    transport.connectWebSerial();
-  });
-  $('btn-demo').addEventListener('click', () => {
-    transport.startDemo();
-    toast('Demo DroneCAN bus running in WASM (nodes #18, #42, #51)', 'ok');
-  });
-  $('btn-disconnect').addEventListener('click', () => transport.disconnect());
 
   $('gui-node-id').addEventListener('change', () => {
     const v = Math.max(0, Math.min(127, parseInt($('gui-node-id').value, 10) || 0));
@@ -2643,15 +2773,20 @@ async function boot() {
 
   const params = new URLSearchParams(window.location.search);
   if (params.get('demo') === '1') {
+    connTargetCombo.setValue(TARGET_DEMO, { silent: true });
     transport.startDemo();
   } else if (window.location.protocol === 'http:' && !isHostedHttpsOrigin()) {
-    transport.connectWebSocket($('bridge-host').value || defaultBridgeHost());
+    const initialTarget = parseConnectionTarget(connTargetCombo.getValue() || defaultBridgeHost());
+    if (initialTarget.kind === 'ws') {
+      transport.connectWebSocket(initialTarget.host);
+    }
   }
 
   window.__TWAI_APP__ = {
     wasm, state, proto, capture, busUtil, replay, transport, plotter,
     collectCurrentConfig, applyConfig, persistConfigNow,
     combos: {
+      connTargetCombo,
       fltDirCombo, fltKindCombo, fltNodeCombo, fltTypeCombo,
       cfgNodeModeCombo, cfgBitrateCombo,
       logNodeCombo, logLevelCombo, fwTargetCombo,

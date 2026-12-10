@@ -138,14 +138,41 @@ header.topbar {
 }
 
 .conn-group.conn-bus {
-  flex: 0 1 auto;
+  flex: 0 1 364px;
+  flex-wrap: nowrap;
 }
 
-#bridge-host {
-  flex: 1 1 130px;
-  min-width: 96px;
-  max-width: 190px;
-  width: 140px;
+.conn-group.conn-bus .conn-target-combo {
+  flex: 1 1 240px;
+  min-width: 110px;
+  max-width: 242px;
+  width: auto;
+}
+
+.conn-group.conn-bus .conn-target-combo .combo-menu {
+  min-width: max(100%, 340px);
+}
+
+#btn-connect {
+  flex: 0 0 auto;
+  min-width: 98px;
+}
+
+.btn-connecting {
+  background: var(--warn-bg);
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.btn-connecting:hover:not(:disabled) {
+  background: var(--warn-bg);
+  filter: brightness(0.97);
+}
+
+.btn-disconnect:hover:not(:disabled) {
+  border-color: rgba(207, 34, 46, 0.45);
+  color: var(--fail);
+  background: var(--fail-bg);
 }
 
 .seg {
@@ -405,6 +432,13 @@ table.data-table td .combo .combo-input {
   min-width: 0;
   padding-right: 26px !important;
   text-overflow: ellipsis;
+}
+
+.combo-input:disabled {
+  background: var(--surface-2);
+  color: var(--ink);
+  opacity: 0.85;
+  cursor: default;
 }
 
 .combo-select-input {

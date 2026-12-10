@@ -109,6 +109,7 @@ export class SearchCombobox {
     strict = false,  // only allow values present in options
     selectOnly = false, // non-editable dropdown using identical .combo styling
     displayLabel = false, // show matching option.label in the input instead of raw value
+    selectOnFocus = false, // select input text on focus (address-bar style)
     autoExpand = false, // auto-size container width to full value when space permits
     minWidth = 140,
     mono = true,
@@ -116,6 +117,8 @@ export class SearchCombobox {
     ariaLabel = '',
     getOptions = () => [],
     onChange = () => {},
+    onSubmit = null,
+    onOpen = null,
     formatMultiValue = null,
     formatFullTooltip = null,
     parseMultiValue = null,
@@ -127,10 +130,13 @@ export class SearchCombobox {
     this.strict = selectOnly ? true : strict;
     this.selectOnly = Boolean(selectOnly);
     this.displayLabel = Boolean(displayLabel || selectOnly);
+    this.selectOnFocus = Boolean(selectOnFocus);
     this.autoExpand = Boolean(autoExpand);
     this.minWidth = minWidth;
     this.getOptions = getOptions;
     this.onChange = onChange;
+    this.onSubmit = onSubmit;
+    this.onOpen = onOpen;
     this.formatMultiValue = formatMultiValue || ((vals) => Array.from(vals).join(', '));
     this.formatFullTooltip = formatFullTooltip;
     this.parseMultiValue = parseMultiValue;
@@ -252,6 +258,9 @@ export class SearchCombobox {
     this.input.addEventListener('focus', () => {
       if (this._disabled || this.selectOnly) return;
       this.filterText = '';
+      if (this.selectOnFocus) {
+        this.input.select();
+      }
       this.openMenu();
     });
 
@@ -345,6 +354,10 @@ export class SearchCombobox {
           else this.openMenu();
         } else if (this.strict && this.mode === 'single') {
           this._enforceStrict();
+        } else if (this.onSubmit) {
+          ev.preventDefault();
+          this.closeMenu();
+          this.onSubmit(this.value);
         }
       }
     });
@@ -530,6 +543,7 @@ export class SearchCombobox {
     this.open = true;
     this.activeIndex = -1;
     this.menu.style.display = 'block';
+    if (this.onOpen) this.onOpen();
     this._renderMenu();
     this._positionMenu();
   }

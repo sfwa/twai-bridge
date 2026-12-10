@@ -23,12 +23,8 @@
 
     <div class="topbar-controls">
       <div class="conn-group conn-bus">
-        <span class="pill pill-skip" id="conn-pill">disconnected</span>
-        <input type="text" id="bridge-host" class="mono" placeholder="10.65.82.1" title="Bridge HTTP/WebSocket host (default AP IP 10.65.82.1)">
-        <button class="btn btn-primary btn-sm" id="btn-connect">Connect</button>
-        <button class="btn btn-sm" id="btn-serial" title="Connect directly over USB Serial/JTAG (WebSerial — works from https://twai-bridge.e76.ch)">USB Serial</button>
-        <button class="btn btn-sm" id="btn-demo" title="Run in-browser simulated DroneCAN bus via WASM">Demo Bus</button>
-        <button class="btn btn-sm" id="btn-disconnect" disabled>Disconnect</button>
+        <div id="conn-target-combo" class="conn-target-combo"></div>
+        <button class="btn btn-primary btn-sm" id="btn-connect" title="Connect to selected bridge IP/port, USB serial device, or Demo Bus">Connect</button>
       </div>
 
       <div class="conn-group">

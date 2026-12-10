@@ -89,6 +89,17 @@ export function normalizeConfig(raw) {
     connection: {
       bridgeHost: typeof conn.bridgeHost === 'string' ? conn.bridgeHost.trim() : '',
       localNodeId: clampInt(conn.localNodeId, 0, 127, 127),
+      recentTargets: Array.isArray(conn.recentTargets)
+        ? conn.recentTargets
+          .filter((r) => r && typeof r.value === 'string' && r.value.trim())
+          .slice(0, 8)
+          .map((r) => ({
+            value: r.value.trim().slice(0, 128),
+            label: typeof r.label === 'string' && r.label.trim() ? r.label.trim().slice(0, 128) : r.value.trim().slice(0, 128),
+            kind: r.kind === 'serial' || r.value.trim().startsWith('serial:') ? 'serial' : 'ws',
+            lastUsed: Number.isFinite(Number(r.lastUsed)) ? Number(r.lastUsed) : 0,
+          }))
+        : [],
     },
     bridge: {
       node_mode: nodeMode,
