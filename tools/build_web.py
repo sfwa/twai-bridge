@@ -25,6 +25,7 @@ MODULE_ORDER = (
     "capture.js",
     "protocol.js",
     "transport.js",
+    "combobox.js",
     "app.js",
 )
 

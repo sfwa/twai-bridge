@@ -10,6 +10,11 @@ import {
   parseNodeFilter,
 } from './capture.js';
 import {
+  SearchCombobox,
+  formatNodeIdRanges,
+  listNumericFieldPaths,
+} from './combobox.js';
+import {
   DroneCanProtocolManager,
   HEALTH_LABELS,
   MODE_LABELS,
@@ -111,6 +116,7 @@ function getFieldByPath(obj, pathStr) {
     if (cur === null || cur === undefined) return undefined;
     cur = Array.isArray(cur) ? cur[Number(p)] : cur[p];
   }
+  if (typeof cur === 'boolean') return cur ? 1 : 0;
   return typeof cur === 'number' && Number.isFinite(cur) ? cur : undefined;
 }
 
@@ -136,13 +142,18 @@ function summarizeValue(val) {
   return parts.join(' ');
 }
 
+function parseNodeMultiSet(raw) {
+  const s = parseNodeFilter(raw);
+  if (!s) return new Set();
+  return new Set(Array.from(s, (n) => String(n)));
+}
+
 /* ---- Main Application ---- */
 
 async function boot() {
-  const { wasmBytes, constants, source } = await loadWasmAndConstants();
+  const { wasmBytes, constants } = await loadWasmAndConstants();
   const wasm = await DroneCanWasm.fromBytes(wasmBytes, constants);
 
-  $('wasm-badge').textContent = `WASM ${fmtBytes(wasmBytes.length)} (${source}) · ${wasm.schema.types.length} types`;
   $('foot-stats').textContent = `${wasm.schema.types.length} DSDL types · sfwa-dronecan`;
 
   const state = {
@@ -163,6 +174,8 @@ async function boot() {
     fpsHistory: new Array(60).fill(0),
     dirtyMonitor: false,
     dirtyNodes: false,
+    dirtyBridge: false,
+    dirtyLogs: false,
     dirtyCapture: false,
     dirtyPlot: false,
     stagedFw: null, // { name, bytes }
@@ -229,8 +242,14 @@ async function boot() {
     getLocalNodeId: () => state.localNodeId,
     onUpdate: (what) => {
       if (what === 'firmware') renderFirmwarePanel();
-      if (what === 'nodes' || what === 'params' || what === 'logs' || what === 'allocations' || what === 'reset') {
+      if (what === 'nodes' || what === 'params' || what === 'reset') {
         state.dirtyNodes = true;
+      }
+      if (what === 'allocations' || what === 'reset') {
+        state.dirtyBridge = true;
+      }
+      if (what === 'logs' || what === 'reset') {
+        state.dirtyLogs = true;
       }
     },
   });
@@ -263,6 +282,242 @@ async function boot() {
     },
     onStateChange: (rs) => renderReplayState(rs),
   });
+
+  /* ---- Option Providers for Searchable Node & Data Type Comboboxes ---- */
+
+  const allTypesWithId = wasm.schema.types
+    .filter((t) => t.dtid !== null)
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  const dataTypeOptionsAll = allTypesWithId.map((t) => ({
+    value: t.name,
+    label: t.name,
+    badge: `${t.kind === 'service' ? 'SVC' : 'MSG'} ${t.dtid}`,
+    searchText: `${t.dtid} ${t.name} ${t.kind}`,
+  }));
+
+  const dataTypeOptionsMessages = allTypesWithId
+    .filter((t) => t.kind === 'message')
+    .map((t) => ({
+      value: t.name,
+      label: t.name,
+      badge: `MSG ${t.dtid}`,
+      searchText: `${t.dtid} ${t.name}`,
+    }));
+
+  function getNodeOptions({ includeWildcard = false, includeLocal = false, includeAnonymous = false } = {}) {
+    const opts = [];
+    const seen = new Set();
+    if (includeWildcard) {
+      opts.push({ value: '*', label: '*', sublabel: 'All nodes', searchText: '* all any' });
+      seen.add('*');
+    }
+    const sortedNodes = Array.from(proto.nodes.values()).sort((a, b) => a.nodeId - b.nodeId);
+    for (const n of sortedNodes) {
+      const val = String(n.nodeId);
+      seen.add(val);
+      const badge = n.online ? (HEALTH_LABELS[n.status?.health ?? 0] || 'ONLINE') : 'OFFLINE';
+      opts.push({
+        value: val,
+        label: `#${n.nodeId}`,
+        sublabel: n.name || '(discovering…)',
+        badge,
+        searchText: `${n.nodeId} #${n.nodeId} ${n.name || ''}`,
+      });
+    }
+    // Include any node IDs known from allocations table not yet in proto.nodes.
+    for (const [nid] of Array.from(proto.allocations.entries()).sort((a, b) => a[0] - b[0])) {
+      const val = String(nid);
+      if (seen.has(val)) continue;
+      seen.add(val);
+      opts.push({
+        value: val,
+        label: `#${nid}`,
+        sublabel: 'allocated node',
+        badge: 'ALLOC',
+        searchText: `${nid} #${nid} allocated`,
+      });
+    }
+    if (includeLocal) {
+      const lval = String(state.localNodeId);
+      if (!seen.has(lval)) {
+        seen.add(lval);
+        opts.push({
+          value: lval,
+          label: `#${state.localNodeId}`,
+          sublabel: 'Local GUI node',
+          badge: 'LOCAL',
+          searchText: `${state.localNodeId} #${state.localNodeId} local gui`,
+        });
+      }
+    }
+    if (includeAnonymous && !seen.has('0')) {
+      opts.push({ value: '0', label: '#0', sublabel: 'Anonymous', badge: 'ANON', searchText: '0 #0 anonymous' });
+    }
+    return opts;
+  }
+
+  /* ---- Instantiate All Searchable Comboboxes ---- */
+
+  const fltNodeCombo = new SearchCombobox($('flt-node-combo'), {
+    mode: 'multi',
+    placeholder: 'All nodes…',
+    ariaLabel: 'Filter by node ID or name',
+    getOptions: () => getNodeOptions(),
+    parseMultiValue: parseNodeMultiSet,
+    formatMultiValue: formatNodeIdRanges,
+    onChange: () => renderMonitor(),
+  });
+
+  const fltTypeCombo = new SearchCombobox($('flt-type-combo'), {
+    mode: 'single',
+    placeholder: 'Search DTID or name…',
+    ariaLabel: 'Filter by data type ID or name',
+    getOptions: () => dataTypeOptionsAll,
+    onChange: () => renderMonitor(),
+  });
+
+  const logNodeCombo = new SearchCombobox($('log-node-combo'), {
+    mode: 'multi',
+    placeholder: 'All nodes…',
+    ariaLabel: 'Filter logs by node ID or name',
+    getOptions: () => getNodeOptions(),
+    parseMultiValue: parseNodeMultiSet,
+    formatMultiValue: formatNodeIdRanges,
+    onChange: () => renderLogs(),
+  });
+
+  const fwTargetCombo = new SearchCombobox($('fw-target-combo'), {
+    mode: 'single',
+    placeholder: 'Search node by ID or name…',
+    ariaLabel: 'Firmware update target node ID',
+    initialValue: '42',
+    getOptions: () => getNodeOptions(),
+  });
+
+  const injTypeCombo = new SearchCombobox($('inj-type-combo'), {
+    mode: 'single',
+    strict: true,
+    placeholder: 'Search data type by ID or name…',
+    ariaLabel: 'Injector data type',
+    initialValue: state.injTypeName,
+    getOptions: () => dataTypeOptionsAll,
+    onChange: (val) => {
+      if (val && wasm.resolveType(val)) {
+        selectInjectorType(val);
+      }
+    },
+  });
+
+  const injSrcCombo = new SearchCombobox($('inj-src-combo'), {
+    mode: 'single',
+    placeholder: '0–127 or search…',
+    ariaLabel: 'Injector source node ID',
+    initialValue: '127',
+    getOptions: () => getNodeOptions({ includeLocal: true, includeAnonymous: true }),
+    onChange: () => updateInjectorPreview(),
+  });
+
+  const injDstCombo = new SearchCombobox($('inj-dst-combo'), {
+    mode: 'single',
+    placeholder: '1–127 or search…',
+    ariaLabel: 'Injector destination node ID',
+    initialValue: '42',
+    getOptions: () => getNodeOptions(),
+    onChange: () => updateInjectorPreview(),
+  });
+
+  const expNodeMinCombo = new SearchCombobox($('exp-node-min-combo'), {
+    mode: 'single',
+    placeholder: '0',
+    ariaLabel: 'Minimum node ID',
+    getOptions: () => getNodeOptions(),
+    onChange: () => renderCapturePanel(),
+  });
+
+  const expNodeMaxCombo = new SearchCombobox($('exp-node-max-combo'), {
+    mode: 'single',
+    placeholder: '127',
+    ariaLabel: 'Maximum node ID',
+    getOptions: () => getNodeOptions(),
+    onChange: () => renderCapturePanel(),
+  });
+
+  const expNodeListCombo = new SearchCombobox($('exp-node-list-combo'), {
+    mode: 'multi',
+    placeholder: 'Search or pick nodes (Shift+click range)…',
+    ariaLabel: 'Specific nodes or ranges',
+    getOptions: () => getNodeOptions(),
+    parseMultiValue: parseNodeMultiSet,
+    formatMultiValue: formatNodeIdRanges,
+    onChange: () => renderCapturePanel(),
+  });
+
+  const expDtidCombo = new SearchCombobox($('exp-dtid-combo'), {
+    mode: 'single',
+    placeholder: 'Search DTID or name…',
+    ariaLabel: 'Filter export by data type ID or name',
+    getOptions: () => dataTypeOptionsAll,
+    onChange: () => renderCapturePanel(),
+  });
+
+  const plotNodeCombo = new SearchCombobox($('plot-node-combo'), {
+    mode: 'single',
+    placeholder: '* or node…',
+    ariaLabel: 'Plotter node ID',
+    initialValue: '*',
+    getOptions: () => getNodeOptions({ includeWildcard: true }),
+  });
+
+  const defaultPlotType = wasm.resolveType('uavcan.equipment.air_data.RawAirData')
+    ? 'uavcan.equipment.air_data.RawAirData'
+    : (dataTypeOptionsMessages[0]?.value || '');
+
+  const getValidPlotFieldOptions = () => {
+    const tName = plotTypeCombo ? plotTypeCombo.getValue() : defaultPlotType;
+    return listNumericFieldPaths(wasm, tName, 'message').map((p) => ({
+      value: p.path,
+      label: p.path,
+      badge: p.typeLabel,
+      searchText: `${p.path} ${p.typeLabel}`,
+    }));
+  };
+
+  let plotFieldCombo;
+  const plotTypeCombo = new SearchCombobox($('plot-type-combo'), {
+    mode: 'single',
+    strict: true,
+    placeholder: 'Search message type by ID or name…',
+    ariaLabel: 'Plotter data type',
+    initialValue: defaultPlotType,
+    getOptions: () => dataTypeOptionsMessages,
+    onChange: () => {
+      if (plotFieldCombo) {
+        const opts = getValidPlotFieldOptions();
+        plotFieldCombo.setValue(opts[0]?.value || '', { silent: true });
+        plotFieldCombo.refresh();
+      }
+    },
+  });
+
+  const initialPlotFieldOpts = getValidPlotFieldOptions();
+  const initialPlotField = initialPlotFieldOpts.some((o) => o.value === 'differential_pressure')
+    ? 'differential_pressure'
+    : (initialPlotFieldOpts[0]?.value || '');
+
+  plotFieldCombo = new SearchCombobox($('plot-field-combo'), {
+    mode: 'single',
+    strict: true,
+    placeholder: 'Select valid field path…',
+    ariaLabel: 'Plotter field path',
+    initialValue: initialPlotField,
+    getOptions: getValidPlotFieldOptions,
+  });
+
+  const nodeCombos = [
+    fltNodeCombo, logNodeCombo, fwTargetCombo, injSrcCombo, injDstCombo,
+    expNodeMinCombo, expNodeMaxCombo, expNodeListCombo, plotNodeCombo,
+  ];
 
   function ingestFrame(frame, { fromTx = false, fromReplay = false } = {}) {
     if (fromTx) state.txCount++;
@@ -317,7 +572,6 @@ async function boot() {
         }
       }
 
-      // Feed protocol services & demo bus & plotter
       if (dec.ok) {
         proto.onDecodedTransfer(chosen, dec, Date.now());
         if (fromTx) {
@@ -368,7 +622,7 @@ async function boot() {
       for (const a of st.allocations) {
         if (a.node_id && a.unique_id) proto.allocations.set(Number(a.node_id), String(a.unique_id));
       }
-      state.dirtyNodes = true;
+      state.dirtyBridge = true;
     }
   }
 
@@ -378,8 +632,8 @@ async function boot() {
     return {
       dir: $('flt-dir').value,
       kind: $('flt-kind').value,
-      nodeSet: parseNodeFilter($('flt-node').value),
-      query: $('flt-type').value.trim().toLowerCase(),
+      nodeSet: parseNodeFilter(fltNodeCombo.getValue()),
+      query: fltTypeCombo.getValue().trim().toLowerCase(),
     };
   }
 
@@ -484,7 +738,6 @@ async function boot() {
     const kindName = idInfo.transferKind === TRANSFER_MESSAGE ? 'Message'
       : (idInfo.transferKind === TRANSFER_REQUEST ? 'Service Request' : 'Service Response');
     metaEl.innerHTML =
-      `<span class="pill pill-accent">sfwa-dronecan</span> ` +
       `<strong>${esc(item.typeName)}</strong> · ${kindName} · DTID <code>${idInfo.dtid}</code> · ` +
       `Src <code>${idInfo.srcNodeId}</code>` + (idInfo.isService ? ` → Dst <code>${idInfo.dstNodeId}</code>` : '') +
       ` · Pri <code>${idInfo.priority}</code>`;
@@ -529,9 +782,9 @@ async function boot() {
     }
   }
 
-  /* ---- Tab 2: Nodes, Params, Allocator, Logs ---- */
+  /* ---- Tab 2: Nodes & Hidden-Until-Selected Inspector ---- */
 
-  function renderNodesAndBridge() {
+  function renderNodes() {
     const entries = Array.from(proto.nodes.values()).sort((a, b) => a.nodeId - b.nodeId);
     $('cnt-nodes').textContent = String(entries.filter((n) => n.online).length);
 
@@ -555,27 +808,17 @@ async function boot() {
         '</tr>';
     }).join('') || '<tr><td colspan="7" class="muted" style="text-align:center;padding:18px">No nodes heard yet.</td></tr>';
 
-    // Keep firmware target dropdown synchronized.
-    const fwSel = $('fw-target-select');
-    const prevSel = fwSel.value;
-    fwSel.innerHTML = entries.map((n) => `<option value="${n.nodeId}">#${n.nodeId} · ${esc(n.name || 'unknown')}</option>`).join('') ||
-      '<option value="42">#42 (manual)</option>';
-    if (prevSel && Array.from(fwSel.options).some((o) => o.value === prevSel)) {
-      fwSel.value = prevSel;
-    }
-
-    // Selected node inspector
     const node = state.selectedNodeId !== null ? proto.nodes.get(state.selectedNodeId) : null;
-    $('btn-insp-refresh').disabled = !node;
-    $('btn-insp-fw').disabled = !node;
-    $('btn-insp-restart').disabled = !node;
-    $('insp-params-section').style.display = node ? 'block' : 'none';
+    const layout = $('nodes-layout');
+    const inspCard = $('node-inspector-card');
 
     if (!node) {
-      $('insp-title').textContent = 'Node Inspector';
-      $('insp-info').innerHTML = '<span class="muted">Select a node from the table above.</span>';
+      layout.classList.remove('has-selection');
+      inspCard.style.display = 'none';
     } else {
-      $('insp-title').textContent = `Node Inspector · #${node.nodeId} ${node.name || ''}`;
+      layout.classList.add('has-selection');
+      inspCard.style.display = 'block';
+      $('insp-title').textContent = `Node #${node.nodeId}${node.name ? ' · ' + node.name : ''}`;
       const sw = node.info?.software_version;
       const hw = node.info?.hardware_version;
       const vssc = node.status?.vendor_specific_status_code ?? 0;
@@ -607,23 +850,40 @@ async function boot() {
       }).join('') || `<tr><td colspan="8" class="muted" style="text-align:center;padding:12px">${node.paramsLoading ? 'Fetching parameters…' : 'Click Fetch All to query parameters.'}</td></tr>`;
     }
 
-    // Allocation table
+    for (const c of nodeCombos) c.refresh();
+  }
+
+  /* ---- Tab 3: Bridge ---- */
+
+  function renderBridge() {
     const allocRows = Array.from(proto.allocations.entries()).sort((a, b) => a[0] - b[0]);
     $('alloc-tbody').innerHTML = allocRows.map(([nid, uid]) =>
       `<tr><td class="mono"><strong>${nid}</strong></td><td class="mono">${esc(uid.match(/.{1,2}/g)?.join(' ') || uid)}</td></tr>`
-    ).join('') || '<tr><td colspan="2" class="muted" style="text-align:center;padding:10px">No UID bindings observed yet.</td></tr>';
+    ).join('') || '<tr><td colspan="2" class="muted" style="text-align:center;padding:14px">No UID bindings observed yet.</td></tr>';
+  }
 
-    // Log messages
+  /* ---- Tab 4: Log Messages ---- */
+
+  function renderLogs() {
+    $('cnt-logs').textContent = String(proto.logs.length);
     const minLvl = Number($('log-level-filter').value) || 0;
-    const logs = proto.logs.filter((l) => l.level >= minLvl).slice(-120).reverse();
+    const nodeSet = parseNodeFilter(logNodeCombo.getValue());
+    const q = $('log-text-filter').value.trim().toLowerCase();
+    const logs = proto.logs.filter((l) => {
+      if (l.level < minLvl) return false;
+      if (nodeSet && !nodeSet.has(l.nodeId)) return false;
+      if (q && !`${l.source} ${l.text}`.toLowerCase().includes(q)) return false;
+      return true;
+    }).slice(-200).reverse();
+
     $('logs-tbody').innerHTML = logs.map((l) => {
       const cls = l.level >= 3 ? 'pill-fail' : (l.level === 2 ? 'pill-warn' : (l.level === 1 ? 'pill-info' : 'pill-skip'));
       const t = new Date(l.tsMs).toLocaleTimeString('en-GB', { hour12: false });
-      return `<tr><td class="mono">${t}</td><td class="mono">${l.nodeId}</td><td><span class="pill ${cls}">${l.levelName}</span></td><td class="mono">${esc(l.source)}</td><td>${esc(l.text)}</td></tr>`;
-    }).join('') || '<tr><td colspan="5" class="muted" style="text-align:center;padding:12px">No LogMessage traffic received.</td></tr>';
+      return `<tr><td class="mono">${t}</td><td class="mono">${l.nodeId}</td><td><span class="pill ${cls}">${l.levelName}</span></td><td class="mono">${esc(l.source)}</td><td style="white-space:normal">${esc(l.text)}</td></tr>`;
+    }).join('') || '<tr><td colspan="5" class="muted" style="text-align:center;padding:16px">No LogMessage traffic received.</td></tr>';
   }
 
-  /* ---- Tab 3: Firmware Update ---- */
+  /* ---- Tab 5: Firmware Update ---- */
 
   function renderFirmwarePanel() {
     const fw = proto.fw;
@@ -652,7 +912,7 @@ async function boot() {
     renderFirmwarePanel();
   }
 
-  /* ---- Tab 4: Traffic Injector ---- */
+  /* ---- Tab 6: Traffic Injector ---- */
 
   const INJECTOR_PRESETS = [
     { label: 'NodeStatus', type: 'uavcan.protocol.NodeStatus', part: 'message', val: { uptime_sec: 100, health: 0, mode: 0, sub_mode: 0, vendor_specific_status_code: 0 } },
@@ -663,33 +923,7 @@ async function boot() {
     { label: 'RestartNode', type: 'uavcan.protocol.RestartNode', part: 'request', val: { magic_number: '0xACCE551B1E' } },
   ];
 
-  function populateTypeSelects() {
-    const withId = wasm.schema.types.filter((t) => t.dtid !== null).sort((a, b) => a.name.localeCompare(b.name));
-
-    const refreshInjList = () => {
-      const q = $('inj-type-search').value.trim().toLowerCase();
-      const sel = $('inj-type-select');
-      const matches = withId.filter((t) => !q || t.name.toLowerCase().includes(q) || String(t.dtid).includes(q));
-      sel.innerHTML = matches.map((t) =>
-        `<option value="${esc(t.name)}">[${t.kind === 'service' ? 'SVC' : 'MSG'} ${t.dtid}] ${esc(t.name)}</option>`
-      ).join('');
-      if (matches.some((t) => t.name === state.injTypeName)) {
-        sel.value = state.injTypeName;
-      } else if (matches.length) {
-        selectInjectorType(matches[0].name);
-      }
-    };
-    $('inj-type-search').addEventListener('input', refreshInjList);
-    refreshInjList();
-
-    // Populate Plotter message dropdown
-    const msgs = withId.filter((t) => t.kind === 'message');
-    $('plot-type').innerHTML = msgs.map((t) => `<option value="${esc(t.name)}">${esc(t.name)}</option>`).join('');
-    if (msgs.some((t) => t.name === 'uavcan.equipment.air_data.RawAirData')) {
-      $('plot-type').value = 'uavcan.equipment.air_data.RawAirData';
-    }
-
-    // Injector quick preset buttons
+  function initInjectorPresets() {
     $('inj-presets').innerHTML = INJECTOR_PRESETS.map((p, i) =>
       `<button class="btn btn-sm" data-preset="${i}">${esc(p.label)}</button>`
     ).join('');
@@ -705,7 +939,9 @@ async function boot() {
     const t = wasm.resolveType(typeName);
     if (!t) return;
     state.injTypeName = t.name;
-    if ($('inj-type-select').value !== t.name) $('inj-type-select').value = t.name;
+    if (injTypeCombo.getValue() !== t.name) {
+      injTypeCombo.setValue(t.name, { silent: true });
+    }
 
     const partSel = $('inj-part');
     if (t.kind === 'message') {
@@ -716,7 +952,7 @@ async function boot() {
       state.injPart = partOverride === 'response' ? 'response' : 'request';
     }
     partSel.value = state.injPart;
-    $('inj-dst').disabled = state.injPart === 'message';
+    injDstCombo.setDisabled(state.injPart === 'message');
     state.injValue = valOverride !== null ? valOverride : wasm.buildDefaultValue(t, state.injPart);
     renderInjectorFields();
     updateInjectorPreview();
@@ -752,7 +988,6 @@ async function boot() {
         });
         return cb;
       }
-      // Offer enum options when DSDL constants share field prefix.
       const ctable = tDef.constants?.[partKey];
       const prefix = field.name ? field.name.toUpperCase() + '_' : '';
       const enumEntries = ctable && prefix
@@ -865,7 +1100,6 @@ async function boot() {
         : `${f.code}${f.code === 'bool' ? '' : f.bits}`;
       const arrLabel = f.arrayMode === 'dynamic' ? `[<=${f.maxSize}]` : (f.arrayMode === 'static' ? `[${f.maxSize}]` : '');
 
-      // Convenient UTF-8 / Hex text editor for uint8[] byte arrays (names, paths, log text, unique_id).
       if (f.arrayMode !== 'none' && f.code === 'uint' && f.bits === 8) {
         const row = document.createElement('div');
         row.className = 'dsdl-row';
@@ -984,8 +1218,8 @@ async function boot() {
   function buildInjectorPacketPlan() {
     const typeDef = wasm.resolveType(state.injTypeName);
     const canfd = $('inj-format').value === 'fd';
-    const srcNodeId = Number($('inj-src').value) & 0x7F;
-    const dstNodeId = Number($('inj-dst').value) & 0x7F;
+    const srcNodeId = (parseInt(injSrcCombo.getValue(), 10) || 0) & 0x7F;
+    const dstNodeId = (parseInt(injDstCombo.getValue(), 10) || 0) & 0x7F;
     const priority = Number($('inj-priority').value) & 0x1F;
     const tidIn = Number($('inj-tid').value);
     const transferKind = state.injPart === 'message' ? TRANSFER_MESSAGE
@@ -1016,8 +1250,8 @@ async function boot() {
         nowUs: 0n,
       });
       const lines = [
-        `Codec:   sfwa-dronecan (${plan.canfd ? 'CAN FD / TAO off' : 'Classic CAN / TAO on'})`,
         `Type:    ${plan.typeDef.name} (DTID ${plan.typeDef.dtid}, Sig 0x${plan.typeDef.signature.toString(16).toUpperCase().padStart(16, '0')})`,
+        `Format:  ${plan.canfd ? 'CAN FD (TAO off)' : 'Classic CAN (TAO on)'}`,
         `Payload: ${plan.enc.payload.length} B (${plan.enc.bits} bits) -> ${bytesToHex(plan.enc.payload, ' ')}`,
         `Frames:  ${frames.length}`,
         '',
@@ -1065,18 +1299,18 @@ async function boot() {
     ).join('') || '<tr><td colspan="5" class="muted" style="text-align:center;padding:12px">No active periodic jobs.</td></tr>';
   }
 
-  /* ---- Tab 5: Capture, Export & Replay ---- */
+  /* ---- Tab 7: Capture, Export & Replay ---- */
 
   function getExportFilters() {
     return {
       startSec: $('exp-start').value,
       endSec: $('exp-end').value,
-      nodeMin: $('exp-node-min').value,
-      nodeMax: $('exp-node-max').value,
-      nodeList: $('exp-node-list').value,
+      nodeMin: expNodeMinCombo.getValue().trim(),
+      nodeMax: expNodeMaxCombo.getValue().trim(),
+      nodeList: expNodeListCombo.getValue().trim(),
       nodeMatch: $('exp-node-match').value,
       trafficType: $('exp-traffic').value,
-      dtidQuery: $('exp-dtid').value,
+      dtidQuery: expDtidCombo.getValue().trim(),
     };
   }
 
@@ -1148,22 +1382,28 @@ async function boot() {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
-  /* ---- Tab 6: Real-Time Plotter ---- */
+  /* ---- Tab 8: Real-Time Plotter ---- */
 
   function addPlotTrace(nodeSpec, typeName, fieldPath) {
+    const validPaths = listNumericFieldPaths(wasm, typeName, 'message');
+    if (!validPaths.some((p) => p.path === fieldPath)) {
+      toast(`"${fieldPath}" is not a valid field path for ${typeName}`, 'err');
+      return false;
+    }
     const id = state.plotNextId++;
     const color = PLOT_COLORS[(id - 1) % PLOT_COLORS.length];
     state.plotTraces.push({
       id,
-      node: String(nodeSpec || '*').trim(),
+      node: String(nodeSpec || '*').trim() || '*',
       typeName,
-      fieldPath: String(fieldPath || '').trim(),
+      fieldPath,
       color,
       points: [],
       lastVal: null,
     });
     renderPlotLegend();
     state.dirtyPlot = true;
+    return true;
   }
 
   function recordPlotPoints(transfer, decoded) {
@@ -1231,7 +1471,6 @@ async function boot() {
     vMin -= vPad;
     vMax += vPad;
 
-    // Gridlines
     ctx.strokeStyle = borderCol;
     ctx.lineWidth = 1;
     ctx.fillStyle = mutedCol;
@@ -1301,11 +1540,9 @@ async function boot() {
     renderFirmwarePanel();
   });
 
-  $('btn-theme').addEventListener('click', () => {
-    const cur = document.documentElement.dataset.theme;
-    document.documentElement.dataset.theme = cur === 'dark' ? 'light' : 'dark';
-    drawPlotCanvas();
-  });
+  if (window.matchMedia) {
+    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => drawPlotCanvas());
+  }
 
   // Tabs
   document.querySelectorAll('.tab-btn').forEach((btn) => {
@@ -1313,7 +1550,9 @@ async function boot() {
       state.activeTab = btn.dataset.tab;
       document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
       document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${state.activeTab}`));
-      if (state.activeTab === 'nodes') renderNodesAndBridge();
+      if (state.activeTab === 'nodes') renderNodes();
+      if (state.activeTab === 'bridge') renderBridge();
+      if (state.activeTab === 'logs') renderLogs();
       if (state.activeTab === 'capture') renderCapturePanel();
       if (state.activeTab === 'plotter') drawPlotCanvas();
       if (state.activeTab === 'firmware') renderFirmwarePanel();
@@ -1344,8 +1583,7 @@ async function boot() {
     $('view-frames').classList.remove('active');
     renderMonitor();
   });
-  ['flt-dir', 'flt-kind', 'flt-node', 'flt-type'].forEach((id) => {
-    $(id).addEventListener('input', renderMonitor);
+  ['flt-dir', 'flt-kind'].forEach((id) => {
     $(id).addEventListener('change', renderMonitor);
   });
 
@@ -1380,15 +1618,14 @@ async function boot() {
   $('disp-decoded').addEventListener('click', () => setDissectorTab('decoded'));
   $('disp-encoded').addEventListener('click', () => setDissectorTab('encoded'));
 
-  // Nodes & Bridge controls
+  // Nodes controls
   $('nodes-tbody').addEventListener('click', async (ev) => {
     const actBtn = ev.target.closest('button[data-act]');
     if (actBtn) {
       ev.stopPropagation();
       const nid = Number(actBtn.dataset.nid);
       if (actBtn.dataset.act === 'fw') {
-        $('fw-target-manual').value = String(nid);
-        $('fw-target-select').value = String(nid);
+        fwTargetCombo.setValue(String(nid));
         document.querySelector('.tab-btn[data-tab="firmware"]').click();
       } else if (actBtn.dataset.act === 'rst') {
         const ok = await proto.restartNode(nid);
@@ -1398,10 +1635,15 @@ async function boot() {
     }
     const tr = ev.target.closest('tr[data-nid]');
     if (!tr) return;
-    state.selectedNodeId = Number(tr.dataset.nid);
-    renderNodesAndBridge();
+    const nid = Number(tr.dataset.nid);
+    state.selectedNodeId = state.selectedNodeId === nid ? null : nid;
+    renderNodes();
   });
 
+  $('btn-insp-close').addEventListener('click', () => {
+    state.selectedNodeId = null;
+    renderNodes();
+  });
   $('btn-insp-refresh').addEventListener('click', async () => {
     if (state.selectedNodeId === null) return;
     const r = await proto.requestNodeInfo(state.selectedNodeId);
@@ -1409,8 +1651,7 @@ async function boot() {
   });
   $('btn-insp-fw').addEventListener('click', () => {
     if (state.selectedNodeId === null) return;
-    $('fw-target-manual').value = String(state.selectedNodeId);
-    $('fw-target-select').value = String(state.selectedNodeId);
+    fwTargetCombo.setValue(String(state.selectedNodeId));
     document.querySelector('.tab-btn[data-tab="firmware"]').click();
   });
   $('btn-insp-restart').addEventListener('click', async () => {
@@ -1445,6 +1686,7 @@ async function boot() {
     toast(res ? `Set ${name} = ${res.value}` : `Failed to set ${name}`, res ? 'ok' : 'err');
   });
 
+  // Bridge controls
   $('btn-apply-cfg').addEventListener('click', () => {
     const cfg = {
       type: 'set_config',
@@ -1458,16 +1700,16 @@ async function boot() {
     const sent = transport.sendControl(cfg);
     toast(sent ? `Applied bridge config (${cfg.node_mode})` : 'Connect to bridge or Demo Bus to apply config', sent ? 'ok' : 'err');
   });
-  $('log-level-filter').addEventListener('change', renderNodesAndBridge);
+
+  // Log Messages controls
+  $('log-level-filter').addEventListener('change', renderLogs);
+  $('log-text-filter').addEventListener('input', renderLogs);
   $('btn-log-clear').addEventListener('click', () => {
     proto.logs = [];
-    renderNodesAndBridge();
+    renderLogs();
   });
 
   // Firmware Update controls
-  $('fw-target-select').addEventListener('change', () => {
-    $('fw-target-manual').value = $('fw-target-select').value;
-  });
   const fwDrop = $('fw-dropzone');
   const fwInput = $('fw-file-input');
   fwDrop.addEventListener('click', () => fwInput.click());
@@ -1491,24 +1733,23 @@ async function boot() {
   });
   $('btn-fw-start').addEventListener('click', () => {
     if (!state.stagedFw) return;
-    const target = Number($('fw-target-manual').value) || 42;
+    const target = parseInt(fwTargetCombo.getValue(), 10) || 42;
     proto.startFirmwareUpdate(target, state.stagedFw.name, state.stagedFw.bytes).catch((e) => toast(e.message, 'err'));
   });
   $('btn-fw-abort').addEventListener('click', () => proto.abortFirmwareUpdate('Aborted by user'));
 
   // Injector controls
-  populateTypeSelects();
+  initInjectorPresets();
   selectInjectorType(state.injTypeName, state.injPart, state.injValue);
 
-  $('inj-type-select').addEventListener('change', () => selectInjectorType($('inj-type-select').value));
   $('inj-part').addEventListener('change', () => {
     state.injPart = $('inj-part').value;
-    $('inj-dst').disabled = state.injPart === 'message';
+    injDstCombo.setDisabled(state.injPart === 'message');
     state.injValue = wasm.buildDefaultValue(state.injTypeName, state.injPart);
     renderInjectorFields();
     updateInjectorPreview();
   });
-  ['inj-priority', 'inj-src', 'inj-dst', 'inj-format', 'inj-tid'].forEach((id) => {
+  ['inj-priority', 'inj-format', 'inj-tid'].forEach((id) => {
     $(id).addEventListener('change', updateInjectorPreview);
     $(id).addEventListener('input', updateInjectorPreview);
   });
@@ -1554,8 +1795,8 @@ async function boot() {
       part: state.injPart,
       value: structuredClone(state.injValue),
       canfd: $('inj-format').value === 'fd',
-      srcNodeId: Number($('inj-src').value) & 0x7F,
-      dstNodeId: Number($('inj-dst').value) & 0x7F,
+      srcNodeId: (parseInt(injSrcCombo.getValue(), 10) || 0) & 0x7F,
+      dstNodeId: (parseInt(injDstCombo.getValue(), 10) || 0) & 0x7F,
       priority: Number($('inj-priority').value) & 0x1F,
     };
     const jobId = state.injNextJobId++;
@@ -1628,7 +1869,7 @@ async function boot() {
   $('chk-cap-auto').addEventListener('change', () => {
     capture.autoPersist = $('chk-cap-auto').checked;
   });
-  ['exp-start', 'exp-end', 'exp-node-min', 'exp-node-max', 'exp-node-list', 'exp-node-match', 'exp-traffic', 'exp-dtid'].forEach((id) => {
+  ['exp-start', 'exp-end', 'exp-node-match', 'exp-traffic'].forEach((id) => {
     $(id).addEventListener('input', renderCapturePanel);
     $(id).addEventListener('change', renderCapturePanel);
   });
@@ -1691,8 +1932,9 @@ async function boot() {
 
   // Plotter controls
   $('btn-plot-add').addEventListener('click', () => {
-    addPlotTrace($('plot-node').value, $('plot-type').value, $('plot-field').value);
-    drawPlotCanvas();
+    if (addPlotTrace(plotNodeCombo.getValue(), plotTypeCombo.getValue(), plotFieldCombo.getValue())) {
+      drawPlotCanvas();
+    }
   });
   $('btn-plot-preset').addEventListener('click', () => {
     state.plotTraces = [];
@@ -1733,6 +1975,8 @@ async function boot() {
     $('meta-fps').textContent = `${fps.toFixed(1)} FPS`;
     $('meta-cap').textContent = `${capture.frames.length} frames`;
     $('cnt-cap').textContent = String(capture.frames.length);
+    $('cnt-logs').textContent = String(proto.logs.length);
+    $('cnt-nodes').textContent = String(Array.from(proto.nodes.values()).filter((n) => n.online).length);
 
     if (state.dirtyMonitor && state.activeTab === 'monitor') {
       state.dirtyMonitor = false;
@@ -1740,7 +1984,15 @@ async function boot() {
     }
     if (state.dirtyNodes && state.activeTab === 'nodes') {
       state.dirtyNodes = false;
-      renderNodesAndBridge();
+      renderNodes();
+    }
+    if (state.dirtyBridge && state.activeTab === 'bridge') {
+      state.dirtyBridge = false;
+      renderBridge();
+    }
+    if (state.dirtyLogs && state.activeTab === 'logs') {
+      state.dirtyLogs = false;
+      renderLogs();
     }
     if (state.dirtyCapture && state.activeTab === 'capture') {
       state.dirtyCapture = false;
@@ -1768,14 +2020,14 @@ async function boot() {
 
   // Initial renders
   renderMonitor();
-  renderNodesAndBridge();
+  renderNodes();
+  renderBridge();
+  renderLogs();
   renderFirmwarePanel();
   renderCapturePanel();
   renderPlotLegend();
   drawFpsSparkline();
 
-  // Auto-connect to the hosting bridge when served over HTTP (e.g. ESP32-C3 or dev_bridge.py),
-  // unless ?demo=1 is specified.
   const params = new URLSearchParams(window.location.search);
   if (params.get('demo') === '1') {
     transport.startDemo();
@@ -1783,13 +2035,18 @@ async function boot() {
     transport.connectWebSocket(defaultBridgeHost());
   }
 
-  // Expose debug handle for automated browser checks.
-  window.__TWAI_APP__ = { wasm, state, proto, capture, replay, transport };
+  window.__TWAI_APP__ = {
+    wasm, state, proto, capture, replay, transport,
+    combos: {
+      fltNodeCombo, fltTypeCombo, logNodeCombo, fwTargetCombo,
+      injTypeCombo, injSrcCombo, injDstCombo,
+      expNodeMinCombo, expNodeMaxCombo, expNodeListCombo, expDtidCombo,
+      plotNodeCombo, plotTypeCombo, plotFieldCombo,
+    },
+  };
 }
 
 boot().catch((err) => {
   console.error(err);
-  const b = $('wasm-badge');
-  if (b) b.textContent = `Init error: ${err.message}`;
   toast(`Initialization failed: ${err.message}`, 'err');
 });

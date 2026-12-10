@@ -9,25 +9,22 @@
 <body>
 <div class="shell">
   <header class="topbar">
-    <div class="brand-group">
-      <div class="brand">
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="28" height="28" aria-hidden="true">
-          <rect width="128" height="128" rx="22" fill="#FF8000"/>
-          <g transform="rotate(-12 64 64)">
-            <path d="M99 38H43a13 13 0 0 0 0 26h40a13 13 0 0 1 0 26H25" fill="none" stroke="#242620" stroke-width="10"/>
-            <circle cx="99" cy="38" r="9.5" fill="#242620"/>
-            <circle cx="99" cy="38" r="3.8" fill="#FF8000"/>
-          </g>
-        </svg>
-        <span>sfwa / twai-bridge</span>
-      </div>
-      <span class="brand-sub" id="wasm-badge">WASM loading…</span>
-    </div>
+    <a class="brand" href="https://github.com/sfwa/twai-bridge" target="_blank" rel="noopener noreferrer">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="28" height="28" aria-hidden="true">
+        <rect width="128" height="128" rx="22" fill="#FF8000"/>
+        <g transform="rotate(-12 64 64)">
+          <path d="M99 38H43a13 13 0 0 0 0 26h40a13 13 0 0 1 0 26H25" fill="none" stroke="#242620" stroke-width="10"/>
+          <circle cx="99" cy="38" r="9.5" fill="#242620"/>
+          <circle cx="99" cy="38" r="3.8" fill="#FF8000"/>
+        </g>
+      </svg>
+      <span>sfwa / twai-bridge</span>
+    </a>
 
     <div class="topbar-controls">
-      <div class="conn-group">
+      <div class="conn-group conn-bus">
         <span class="pill pill-skip" id="conn-pill">disconnected</span>
-        <input type="text" id="bridge-host" class="mono" style="width:150px" placeholder="192.168.4.1" title="Bridge HTTP/WebSocket host (default DHCP IP 192.168.4.1)">
+        <input type="text" id="bridge-host" class="mono" placeholder="192.168.4.1" title="Bridge HTTP/WebSocket host (default DHCP IP 192.168.4.1)">
         <button class="btn btn-primary btn-sm" id="btn-connect">Connect</button>
         <button class="btn btn-sm" id="btn-demo" title="Run in-browser simulated DroneCAN bus via WASM">Demo Bus</button>
         <button class="btn btn-sm" id="btn-disconnect" disabled>Disconnect</button>
@@ -37,8 +34,6 @@
         <span class="muted" style="font-size:11.5px">GUI Node</span>
         <input type="number" id="gui-node-id" class="mono" min="0" max="127" value="127" style="width:60px" title="Local GUI DroneCAN node ID (0 = passive anonymous)">
       </div>
-
-      <button class="btn btn-sm" id="btn-theme" title="Toggle light/dark theme">Theme</button>
     </div>
   </header>
 
@@ -56,7 +51,9 @@
 
   <nav class="tabs" role="tablist">
     <button class="tab-btn active" data-tab="monitor">Bus Monitor <span class="tab-count" id="cnt-monitor">0</span></button>
-    <button class="tab-btn" data-tab="nodes">Nodes &amp; Bridge <span class="tab-count" id="cnt-nodes">0</span></button>
+    <button class="tab-btn" data-tab="nodes">Nodes <span class="tab-count" id="cnt-nodes">0</span></button>
+    <button class="tab-btn" data-tab="bridge">Bridge</button>
+    <button class="tab-btn" data-tab="logs">Log Messages <span class="tab-count" id="cnt-logs">0</span></button>
     <button class="tab-btn" data-tab="firmware">Firmware Update</button>
     <button class="tab-btn" data-tab="injector">Traffic Injector <span class="tab-count" id="cnt-jobs">0</span></button>
     <button class="tab-btn" data-tab="capture">Capture &amp; Replay <span class="tab-count" id="cnt-cap">0</span></button>
@@ -88,12 +85,14 @@
           <option value="anonymous">Anonymous</option>
         </select>
       </label>
-      <label>Node
-        <input type="text" id="flt-node" class="mono" placeholder="e.g. 42 or 10-55" style="width:110px">
-      </label>
-      <label>Type / ID
-        <input type="text" id="flt-type" class="mono" placeholder="NodeStatus, 341…" style="width:165px">
-      </label>
+      <div class="toolbar-field">
+        <span>Node</span>
+        <div id="flt-node-combo" style="width:140px"></div>
+      </div>
+      <div class="toolbar-field">
+        <span>Type / ID</span>
+        <div id="flt-type-combo" style="width:210px"></div>
+      </div>
       <label><input type="checkbox" id="chk-autoscroll" checked> Auto-scroll</label>
     </div>
 
@@ -119,135 +118,59 @@
     </div>
   </section>
 
-  <!-- ==================== TAB 2: NODES & BRIDGE ==================== -->
+  <!-- ==================== TAB 2: NODES ==================== -->
   <section class="tab-panel" id="tab-nodes">
-    <div class="grid-split">
-      <div class="stack">
-        <div class="card">
+    <div class="nodes-layout" id="nodes-layout">
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">Online Nodes (uavcan.protocol.NodeStatus)</h3>
+          <span class="muted" style="font-size:12px">Click a node to inspect info, parameters, restart, or flash firmware</span>
+        </div>
+        <div class="table-wrap" style="max-height:480px">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>NID</th>
+                <th>Name</th>
+                <th>Mode</th>
+                <th>Health</th>
+                <th>Uptime</th>
+                <th>VSSC</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="nodes-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card" id="node-inspector-card" style="display:none">
+        <div class="card-head">
+          <h3 class="card-title" id="insp-title">Node Inspector</h3>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button class="btn btn-sm" id="btn-insp-refresh">GetNodeInfo</button>
+            <button class="btn btn-sm btn-primary" id="btn-insp-fw">Update Firmware</button>
+            <button class="btn btn-sm btn-danger" id="btn-insp-restart">Restart Node</button>
+            <button class="btn btn-sm" id="btn-insp-close" title="Close Node Inspector">×</button>
+          </div>
+        </div>
+        <div id="insp-info"></div>
+
+        <div class="mt-12" id="insp-params-section">
           <div class="card-head">
-            <h3 class="card-title">Online Nodes (uavcan.protocol.NodeStatus)</h3>
-            <span class="muted" style="font-size:12px">Click a node to inspect info, parameters, restart, or flash firmware</span>
+            <h4 class="card-title" style="font-size:13px">Configuration Parameters (uavcan.protocol.param)</h4>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button class="btn btn-sm btn-primary" id="btn-param-fetch">Fetch All</button>
+              <button class="btn btn-sm" id="btn-param-save">Store All</button>
+              <button class="btn btn-sm btn-danger" id="btn-param-erase">Erase All</button>
+            </div>
           </div>
           <div class="table-wrap" style="max-height:290px">
             <table class="data-table">
               <thead>
-                <tr>
-                  <th>NID</th>
-                  <th>Name</th>
-                  <th>Mode</th>
-                  <th>Health</th>
-                  <th>Uptime</th>
-                  <th>VSSC</th>
-                  <th>Actions</th>
-                </tr>
+                <tr><th>Idx</th><th>Name</th><th>Type</th><th>Value</th><th>Default</th><th>Min</th><th>Max</th><th></th></tr>
               </thead>
-              <tbody id="nodes-tbody"></tbody>
-            </table>
-          </div>
-        </div>
-
-        <div class="card" id="node-inspector-card">
-          <div class="card-head">
-            <h3 class="card-title" id="insp-title">Node Inspector</h3>
-            <div style="display:flex;gap:6px;flex-wrap:wrap">
-              <button class="btn btn-sm" id="btn-insp-refresh" disabled>GetNodeInfo</button>
-              <button class="btn btn-sm btn-primary" id="btn-insp-fw" disabled>Update Firmware</button>
-              <button class="btn btn-sm btn-danger" id="btn-insp-restart" disabled>Restart Node</button>
-            </div>
-          </div>
-          <div id="insp-info" class="muted">Select a node from the table above.</div>
-
-          <div class="mt-12" id="insp-params-section" style="display:none">
-            <div class="card-head">
-              <h4 class="card-title" style="font-size:13px">Configuration Parameters (uavcan.protocol.param)</h4>
-              <div style="display:flex;gap:6px">
-                <button class="btn btn-sm btn-primary" id="btn-param-fetch">Fetch All</button>
-                <button class="btn btn-sm" id="btn-param-save">Store All</button>
-                <button class="btn btn-sm btn-danger" id="btn-param-erase">Erase All</button>
-              </div>
-            </div>
-            <div class="table-wrap" style="max-height:260px">
-              <table class="data-table">
-                <thead>
-                  <tr><th>Idx</th><th>Name</th><th>Type</th><th>Value</th><th>Default</th><th>Min</th><th>Max</th><th></th></tr>
-                </thead>
-                <tbody id="params-tbody"></tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div class="stack">
-        <div class="card">
-          <div class="card-head">
-            <h3 class="card-title">Bridge Device &amp; Node ID Allocation</h3>
-            <span class="pill pill-accent" id="bridge-hw-pill">ESP32-C3</span>
-          </div>
-          <div class="form-grid">
-            <div class="field-group">
-              <label for="cfg-node-mode">Bridge DroneCAN Role</label>
-              <select id="cfg-node-mode">
-                <option value="allocator">Node ID Allocator (Server)</option>
-                <option value="static">Static Node ID</option>
-                <option value="dynamic">Dynamic Allocation Client</option>
-              </select>
-            </div>
-            <div class="field-group">
-              <label for="cfg-static-id">Static / Allocator Node ID</label>
-              <input type="number" id="cfg-static-id" class="mono" min="1" max="127" value="127">
-            </div>
-            <div class="field-group">
-              <label for="cfg-pref-id">Dynamic Preferred ID (0=any)</label>
-              <input type="number" id="cfg-pref-id" class="mono" min="0" max="125" value="0">
-            </div>
-            <div class="field-group">
-              <label for="cfg-alloc-range">Allocator Pool (Min – Max)</label>
-              <div style="display:flex;gap:4px">
-                <input type="number" id="cfg-alloc-min" class="mono" min="1" max="125" value="1" style="width:50%">
-                <input type="number" id="cfg-alloc-max" class="mono" min="1" max="125" value="125" style="width:50%">
-              </div>
-            </div>
-            <div class="field-group">
-              <label for="cfg-bitrate">TWAI Bitrate (bit/s)</label>
-              <select id="cfg-bitrate" class="mono">
-                <option value="1000000">1000000 (1 Mbps)</option>
-                <option value="500000">500000 (500 kbps)</option>
-                <option value="250000">250000 (250 kbps)</option>
-                <option value="125000">125000 (125 kbps)</option>
-              </select>
-            </div>
-            <div class="field-group" style="justify-content:flex-end">
-              <button class="btn btn-primary" id="btn-apply-cfg">Apply Bridge Config</button>
-            </div>
-          </div>
-
-          <h4 class="card-title mt-12 mb-8" style="font-size:12.5px">Dynamic Node ID Allocation Table</h4>
-          <div class="table-wrap" style="max-height:175px">
-            <table class="data-table">
-              <thead><tr><th>Node ID</th><th>16-byte Hardware Unique ID</th></tr></thead>
-              <tbody id="alloc-tbody"></tbody>
-            </table>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <h3 class="card-title">Log Messages (uavcan.protocol.debug.LogMessage)</h3>
-            <div style="display:flex;gap:6px;align-items:center">
-              <select id="log-level-filter" style="font-size:11.5px">
-                <option value="0">All levels</option>
-                <option value="1">INFO+</option>
-                <option value="2">WARNING+</option>
-                <option value="3">ERROR only</option>
-              </select>
-              <button class="btn btn-sm" id="btn-log-clear">Clear</button>
-            </div>
-          </div>
-          <div class="table-wrap" style="max-height:230px">
-            <table class="data-table">
-              <thead><tr><th>Time</th><th>NID</th><th>Level</th><th>Source</th><th>Text</th></tr></thead>
-              <tbody id="logs-tbody"></tbody>
+              <tbody id="params-tbody"></tbody>
             </table>
           </div>
         </div>
@@ -255,7 +178,100 @@
     </div>
   </section>
 
-  <!-- ==================== TAB 3: FIRMWARE UPDATE ==================== -->
+  <!-- ==================== TAB 3: BRIDGE ==================== -->
+  <section class="tab-panel" id="tab-bridge">
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">Bridge Device &amp; Node ID Allocation</h3>
+          <span class="pill pill-accent" id="bridge-hw-pill">ESP32-C3</span>
+        </div>
+        <div class="form-grid">
+          <div class="field-group">
+            <label for="cfg-node-mode">Bridge DroneCAN Role</label>
+            <select id="cfg-node-mode">
+              <option value="allocator">Node ID Allocator (Server)</option>
+              <option value="static">Static Node ID</option>
+              <option value="dynamic">Dynamic Allocation Client</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="cfg-static-id">Static / Allocator Node ID</label>
+            <input type="number" id="cfg-static-id" class="mono" min="1" max="127" value="127">
+          </div>
+          <div class="field-group">
+            <label for="cfg-pref-id">Dynamic Preferred ID (0=any)</label>
+            <input type="number" id="cfg-pref-id" class="mono" min="0" max="125" value="0">
+          </div>
+          <div class="field-group">
+            <label>Allocator Pool (Min – Max)</label>
+            <div style="display:flex;gap:4px">
+              <input type="number" id="cfg-alloc-min" class="mono" min="1" max="125" value="1" style="width:50%">
+              <input type="number" id="cfg-alloc-max" class="mono" min="1" max="125" value="125" style="width:50%">
+            </div>
+          </div>
+          <div class="field-group">
+            <label for="cfg-bitrate">TWAI Bitrate (bit/s)</label>
+            <select id="cfg-bitrate" class="mono">
+              <option value="1000000">1000000 (1 Mbps)</option>
+              <option value="500000">500000 (500 kbps)</option>
+              <option value="250000">250000 (250 kbps)</option>
+              <option value="125000">125000 (125 kbps)</option>
+            </select>
+          </div>
+          <div class="field-group" style="justify-content:flex-end">
+            <button class="btn btn-primary" id="btn-apply-cfg">Apply Bridge Config</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">Dynamic Node ID Allocation Table</h3>
+          <span class="muted" style="font-size:12px">uavcan.protocol.dynamic_node_id.Allocation</span>
+        </div>
+        <div class="table-wrap" style="max-height:320px">
+          <table class="data-table">
+            <thead><tr><th>Node ID</th><th>16-byte Hardware Unique ID</th></tr></thead>
+            <tbody id="alloc-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== TAB 4: LOG MESSAGES ==================== -->
+  <section class="tab-panel" id="tab-logs">
+    <div class="card">
+      <div class="card-head">
+        <h3 class="card-title">Log Messages (uavcan.protocol.debug.LogMessage)</h3>
+        <div class="toolbar" style="margin-bottom:0">
+          <div class="toolbar-field">
+            <span>Node</span>
+            <div id="log-node-combo" style="width:140px"></div>
+          </div>
+          <label>Level
+            <select id="log-level-filter">
+              <option value="0">All levels</option>
+              <option value="1">INFO+</option>
+              <option value="2">WARNING+</option>
+              <option value="3">ERROR only</option>
+            </select>
+          </label>
+          <input type="text" id="log-text-filter" class="mono" placeholder="Filter source/text…" style="width:180px">
+          <button class="btn btn-sm" id="btn-log-clear">Clear</button>
+        </div>
+      </div>
+      <div class="table-wrap" style="max-height:520px">
+        <table class="data-table">
+          <thead><tr><th>Time</th><th>NID</th><th>Level</th><th>Source</th><th>Text</th></tr></thead>
+          <tbody id="logs-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== TAB 5: FIRMWARE UPDATE ==================== -->
   <section class="tab-panel" id="tab-firmware">
     <div class="grid-2">
       <div class="card stack">
@@ -268,15 +284,9 @@
           and sends <code>uavcan.protocol.file.BeginFirmwareUpdate</code> to the target node.
         </p>
 
-        <div class="form-grid">
-          <div class="field-group">
-            <label for="fw-target-node">Target Node ID</label>
-            <select id="fw-target-select"></select>
-          </div>
-          <div class="field-group">
-            <label for="fw-target-manual">Or Manual Node ID</label>
-            <input type="number" id="fw-target-manual" class="mono" min="1" max="127" value="42">
-          </div>
+        <div class="field-group">
+          <label>Target Node ID</label>
+          <div id="fw-target-combo"></div>
         </div>
 
         <div class="dropzone" id="fw-dropzone">
@@ -315,7 +325,7 @@
     </div>
   </section>
 
-  <!-- ==================== TAB 4: TRAFFIC INJECTOR ==================== -->
+  <!-- ==================== TAB 6: TRAFFIC INJECTOR ==================== -->
   <section class="tab-panel" id="tab-injector">
     <div class="grid-split">
       <div class="card stack">
@@ -326,11 +336,8 @@
 
         <div class="form-grid">
           <div class="field-group" style="grid-column:span 2">
-            <label for="inj-type-search">Filter &amp; Select DSDL Type (147 types)</label>
-            <div style="display:flex;gap:6px">
-              <input type="text" id="inj-type-search" class="mono" placeholder="Search type…" style="width:150px">
-              <select id="inj-type-select" class="mono" style="flex:1"></select>
-            </div>
+            <label>DSDL Data Type (search by ID or name)</label>
+            <div id="inj-type-combo"></div>
           </div>
           <div class="field-group">
             <label for="inj-part">Transfer Kind</label>
@@ -345,12 +352,12 @@
             <input type="number" id="inj-priority" class="mono" min="0" max="31" value="16">
           </div>
           <div class="field-group">
-            <label for="inj-src">Source Node ID</label>
-            <input type="number" id="inj-src" class="mono" min="0" max="127" value="127">
+            <label>Source Node ID</label>
+            <div id="inj-src-combo"></div>
           </div>
           <div class="field-group">
-            <label for="inj-dst">Destination Node ID</label>
-            <input type="number" id="inj-dst" class="mono" min="0" max="127" value="42">
+            <label>Destination Node ID</label>
+            <div id="inj-dst-combo"></div>
           </div>
           <div class="field-group">
             <label for="inj-format">Frame Format</label>
@@ -412,7 +419,7 @@
     </div>
   </section>
 
-  <!-- ==================== TAB 5: CAPTURE & REPLAY ==================== -->
+  <!-- ==================== TAB 7: CAPTURE & REPLAY ==================== -->
   <section class="tab-panel" id="tab-capture">
     <div class="grid-2">
       <div class="card stack">
@@ -447,16 +454,16 @@
             <input type="number" id="exp-end" class="mono" step="0.1" placeholder="end">
           </div>
           <div class="field-group">
-            <label for="exp-node-min">Min Node ID</label>
-            <input type="number" id="exp-node-min" class="mono" min="0" max="127" placeholder="0">
+            <label>Min Node ID</label>
+            <div id="exp-node-min-combo"></div>
           </div>
           <div class="field-group">
-            <label for="exp-node-max">Max Node ID</label>
-            <input type="number" id="exp-node-max" class="mono" min="0" max="127" placeholder="127">
+            <label>Max Node ID</label>
+            <div id="exp-node-max-combo"></div>
           </div>
-          <div class="field-group">
-            <label for="exp-node-list">Specific Nodes / Ranges</label>
-            <input type="text" id="exp-node-list" class="mono" placeholder="e.g. 18,42,50-60">
+          <div class="field-group" style="grid-column:span 2">
+            <label>Specific Nodes / Ranges (multi-select, Shift+click range)</label>
+            <div id="exp-node-list-combo"></div>
           </div>
           <div class="field-group">
             <label for="exp-node-match">Node Match</label>
@@ -476,9 +483,9 @@
               <option value="anonymous">Anonymous Messages</option>
             </select>
           </div>
-          <div class="field-group">
-            <label for="exp-dtid">Data Type / DTID Filter</label>
-            <input type="text" id="exp-dtid" class="mono" placeholder="e.g. NodeStatus or 341">
+          <div class="field-group" style="grid-column:span 2">
+            <label>Data Type / DTID Filter</label>
+            <div id="exp-dtid-combo"></div>
           </div>
         </div>
 
@@ -555,7 +562,7 @@
     </div>
   </section>
 
-  <!-- ==================== TAB 6: PLOTTER ==================== -->
+  <!-- ==================== TAB 8: PLOTTER ==================== -->
   <section class="tab-panel" id="tab-plotter">
     <div class="card stack">
       <div class="card-head" style="margin-bottom:0">
@@ -567,15 +574,18 @@
       </div>
 
       <div class="toolbar" style="margin-bottom:0">
-        <label>Node
-          <input type="text" id="plot-node" class="mono" value="*" placeholder="* or 42" style="width:65px">
-        </label>
-        <label>Type
-          <select id="plot-type" class="mono" style="max-width:290px"></select>
-        </label>
-        <label>Field Path
-          <input type="text" id="plot-field" class="mono" value="differential_pressure" placeholder="e.g. rpm or ned_velocity.0" style="width:200px">
-        </label>
+        <div class="toolbar-field">
+          <span>Node</span>
+          <div id="plot-node-combo" style="width:130px"></div>
+        </div>
+        <div class="toolbar-field">
+          <span>Type</span>
+          <div id="plot-type-combo" style="width:270px"></div>
+        </div>
+        <div class="toolbar-field">
+          <span>Field Path</span>
+          <div id="plot-field-combo" style="width:230px"></div>
+        </div>
         <button class="btn btn-primary btn-sm" id="btn-plot-add">Add Trace</button>
         <button class="btn btn-sm" id="btn-plot-preset">Demo Airspeed + ESC</button>
       </div>

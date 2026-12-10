@@ -12,6 +12,11 @@ import {
   parseCaptureVector,
 } from '../web/capture.js';
 import {
+  computeShiftRangeSelection,
+  formatNodeIdRanges,
+  listNumericFieldPaths,
+} from '../web/combobox.js';
+import {
   DemoBusSimulator,
   DroneCanProtocolManager,
 } from '../web/protocol.js';
@@ -185,6 +190,28 @@ await test('end-to-end DroneCAN NodeMonitor, ParamClient, RestartNode, and Remot
   assert.equal(proto.fw.state, 'done', `expected firmware update done, got ${proto.fw.state}: ${proto.fw.message}`);
   assert.equal(proto.fw.readOffset, 1024);
   assert.equal(sim.nodes[42].swMinor, 5);
+});
+
+await test('combobox helpers enumerate valid DSDL numeric field paths and compute shift-click node ranges', () => {
+  const airPaths = listNumericFieldPaths(dc, 'uavcan.equipment.air_data.RawAirData', 'message').map((p) => p.path);
+  assert.ok(airPaths.includes('static_pressure'));
+  assert.ok(airPaths.includes('differential_pressure'));
+  assert.ok(!airPaths.includes('nonexistent_field'));
+
+  const fixPaths = listNumericFieldPaths(dc, 'uavcan.equipment.gnss.Fix2', 'message').map((p) => p.path);
+  assert.ok(fixPaths.includes('timestamp.usec'));
+  assert.ok(fixPaths.includes('ned_velocity.0'));
+  assert.ok(fixPaths.includes('ned_velocity.2'));
+  assert.ok(!fixPaths.includes('ned_velocity.3'));
+
+  assert.equal(formatNodeIdRanges(['42', '18', '19', '20', '51']), '18-20,42,51');
+  assert.equal(formatNodeIdRanges(new Set(['51', '18', '42'])), '18,42,51');
+
+  const visible = ['10', '18', '42', '51', '127'];
+  const afterShift = computeShiftRangeSelection(visible, new Set(['18']), 1, 3, true);
+  assert.deepEqual(Array.from(afterShift).sort(), ['18', '42', '51']);
+  const afterUnshift = computeShiftRangeSelection(visible, afterShift, 1, 2, false);
+  assert.deepEqual(Array.from(afterUnshift), ['51']);
 });
 
 await test('bundled dist/index.html inline JS parses cleanly and embeds valid WASM archive', async () => {
