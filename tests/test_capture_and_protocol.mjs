@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +15,7 @@ import {
 } from '../web/bus_util.js';
 import {
   CaptureStore,
+  DEFAULT_MAX_FRAMES,
   LEGACY_STORAGE_KEY,
   MAX_MAX_FRAMES,
   MIN_MAX_FRAMES,
@@ -46,6 +48,7 @@ import {
 import {
   DemoBusSimulator,
   DroneCanProtocolManager,
+  buildParamUnion,
 } from '../web/protocol.js';
 import {
   CobsStreamDecoder,
@@ -382,6 +385,43 @@ await test('config_store persists UI and bridge configuration to localStorage an
   assert.deepEqual(reparsed.bridge, loaded.bridge);
   assert.deepEqual(reparsed.ui.plotter.charts, loaded.ui.plotter.charts);
 
+  // Default max frames is 50,000; default GUI node is 126; default bridge mode is static
+  assert.equal(DEFAULT_MAX_FRAMES, 50000);
+  const defaultsOnly = parseConfigJson(JSON.stringify({ ui: {} }));
+  assert.equal(defaultsOnly.connection.localNodeId, 126);
+  assert.equal(defaultsOnly.bridge.node_mode, 'static');
+  assert.equal(defaultsOnly.ui.capture.maxFrames, 50000);
+  assert.equal(defaultsOnly.ui.firmware.targetNode, '');
+  // H6: _importMeta tracks whether bridge section and keys were actually present
+  assert.equal(defaultsOnly._importMeta.hasBridge, false);
+  assert.deepEqual(defaultsOnly._importMeta.bridgePresentKeys, []);
+
+  // H5: XSS trace color strings are rejected/sanitized to null
+  const xssCfg = parseConfigJson(JSON.stringify({
+    ui: {
+      plotter: {
+        charts: [{
+          title: 'Safe',
+          traces: [{ nodeSpec: '42', typeName: 'uavcan.protocol.NodeStatus', fieldPath: 'uptime_sec', color: '#FF8000"><img src=x onerror=alert(1)>' }],
+        }],
+      },
+    },
+  }));
+  assert.equal(xssCfg.ui.plotter.charts[0].traces[0].color, null);
+
+  // C2 / APP-22: serializeConfig & saveConfigToStorage omit wifi_password by default
+  const secretCfg = parseConfigJson(JSON.stringify({
+    bridge: { node_mode: 'static', wifi_ssid: 'lab-ap', wifi_password: 'super-secret-pass' },
+  }));
+  assert.equal(secretCfg._importMeta.hasBridge, true);
+  assert.ok(secretCfg._importMeta.bridgePresentKeys.includes('wifi_password'));
+  const exportedNoSecret = serializeConfig(secretCfg);
+  assert.ok(!exportedNoSecret.includes('super-secret-pass'));
+  assert.ok(!exportedNoSecret.includes('"wifi_password"'));
+  const storageSecret = new MemoryStorage();
+  saveConfigToStorage(secretCfg, storageSecret);
+  assert.ok(!storageSecret.getItem('twai_bridge_config_v1').includes('super-secret-pass'));
+
   assert.throws(() => parseConfigJson('{"format":"twai-bridge-capture-v1"}'), /Unsupported config format/);
   // Auto TWAI bitrate (0) allowed for static/dynamic, clamped to 1 Mbps for allocator
   const autoStatic = parseConfigJson(JSON.stringify({
@@ -594,6 +634,8 @@ await test('bundled dist/index.html inline JS parses cleanly, has zero native se
   assert.ok(!html.includes('id="btn-demo"'), 'separate Demo Bus button should be removed');
   assert.ok(!html.includes('id="btn-disconnect"'), 'separate Disconnect button should be removed');
   assert.ok(html.includes('id="cap-max-frames"'));
+  assert.ok(html.includes('value="50000"'), 'default capture buffer should be 50000');
+  assert.ok(html.includes('value="126"'), 'default GUI node ID should be 126');
   assert.ok(html.includes('IndexedDB Footprint'));
   assert.ok(!html.includes('localStorage Footprint'), 'capture footprint label should use IndexedDB');
   assert.ok(html.includes('id="meta-util-1m"'));
@@ -602,6 +644,12 @@ await test('bundled dist/index.html inline JS parses cleanly, has zero native se
   assert.ok(!/<select[\s>]/i.test(html), 'bundled HTML should not contain raw native <select> elements');
   const m = html.match(/<script>([\s\S]*)<\/script>/);
   assert.ok(m, 'inline <script> block must exist');
+  // H5 / APP-21: CSP meta tag must exist with SHA-256 matching exact inline script body
+  const cspMatch = html.match(/<meta http-equiv="Content-Security-Policy" content="([^"]+)">/);
+  assert.ok(cspMatch, 'CSP meta tag must exist in bundled HTML');
+  const expectedSha = crypto.createHash('sha256').update(m[1], 'utf8').digest('base64');
+  assert.ok(cspMatch[1].includes(`'sha256-${expectedSha}'`), 'CSP script-src sha256 must match bundled script');
+  assert.ok(cspMatch[1].includes("'wasm-unsafe-eval'"), 'CSP must permit wasm-unsafe-eval');
   // Parse-check the bundled JS with Node's V8 compiler (does not execute DOM code).
   new vm.Script(m[1], { filename: 'dist/index.html' });
 
@@ -610,6 +658,134 @@ await test('bundled dist/index.html inline JS parses cleanly, has zero native se
   const embeddedWasm = Buffer.from(b64Match[1], 'base64');
   const mod = await DroneCanWasm.fromBytes(embeddedWasm);
   assert.equal(mod.schema.types.length, 147);
+});
+
+await test('security & UX regressions: bridge node #127 discovery, C4/H8 firmware safety, APP-8 replay isolation, WEBP-8 params, H4 capture bounds, APP-19 plotter scale', async () => {
+  // 1) Bridge node #127 resolves via GetNodeInfo when GUI uses default node #126
+  dc.resetTransport();
+  dc.setNodeId(126);
+  let sim;
+  let proto;
+  let txCount = 0;
+  const deliver = (frame, fromTx, opts = {}) => {
+    const { transfers } = dc.rxFrame(frame);
+    for (const x of transfers) {
+      const dec = dc.decodeTransfer(x);
+      if (dec.ok) {
+        proto.onDecodedTransfer(x, dec, Date.now(), opts);
+        if (fromTx) sim.onGuiTransfer(x, dec);
+      }
+    }
+  };
+  sim = new DemoBusSimulator(dc, (f) => deliver(f, false));
+  proto = new DroneCanProtocolManager(dc, {
+    sendTransfer: ({ type, transferKind, srcNodeId, dstNodeId, priority, transferId, canfd, payload }) => {
+      txCount++;
+      const frames = dc.segmentTransfer({
+        type, transferKind, srcNodeId, dstNodeId, priority, transferId, canfd, payload, nowUs: BigInt(Date.now()) * 1000n,
+      });
+      for (const f of frames) deliver({ ...f, dir: 'tx' }, true);
+    },
+    getLocalNodeId: () => 126,
+  });
+
+  sim._step();
+  assert.ok(proto.nodes.has(127), 'DemoBus should emit bridge node #127');
+  assert.equal(proto.nodes.get(127).name, 'org.sfwa.twai_bridge', 'bridge node #127 should auto-resolve name instead of staying discovering');
+
+  // 2) C4: startFirmwareUpdate rejects invalid or self node IDs
+  const dummyFw = new Uint8Array(128).fill(0x55);
+  await assert.rejects(() => proto.startFirmwareUpdate('', 'a.bin', dummyFw));
+  await assert.rejects(() => proto.startFirmwareUpdate(0, 'a.bin', dummyFw));
+  await assert.rejects(() => proto.startFirmwareUpdate(128, 'a.bin', dummyFw));
+  await assert.rejects(() => proto.startFirmwareUpdate(126, 'a.bin', dummyFw));
+
+  // 3) H8 & WEBP-11: file.GetInfo flags === 9 (FLAG_FILE|FLAG_READABLE),
+  //    rejects unauthorized requesters, and abort clears fw.bytes + stops serving
+  const sentResponses = [];
+  const origSendResp = proto.sendServiceResponse.bind(proto);
+  proto.sendServiceResponse = (typeName, reqTransfer, obj) => {
+    sentResponses.push({ typeName, dst: reqTransfer.source, obj });
+    return origSendResp(typeName, reqTransfer, obj);
+  };
+  const okFw = await proto.startFirmwareUpdate(42, 'probe.bin', dummyFw);
+  assert.equal(okFw, true);
+  const infoResp = sentResponses.find((r) => r.typeName === 'uavcan.protocol.file.GetInfo' && r.dst === 42);
+  assert.ok(infoResp);
+  assert.equal(infoResp.obj.entry_type.flags, 9, 'WEBP-11: entry_type.flags must be FLAG_FILE(1)|FLAG_READABLE(8)=9');
+  // Unauthorized node #51 requesting file.Read gets NOT_FOUND (error=2)
+  sentResponses.length = 0;
+  proto._handleFileRead({ source: 51, destination: 126, priority: 16, transferId: 1 }, { offset: 0, path: { path: Array.from(Buffer.from('probe.bin')) } });
+  assert.equal(sentResponses[0].obj.error.value, 2);
+  // After abort, fw.bytes is wiped and even target #42 gets NOT_FOUND
+  proto.abortFirmwareUpdate('User abort');
+  assert.equal(proto.fw.bytes, null);
+  sentResponses.length = 0;
+  proto._handleFileRead({ source: 42, destination: 126, priority: 16, transferId: 2 }, { offset: 0, path: { path: Array.from(Buffer.from('probe.bin')) } });
+  assert.equal(sentResponses[0].obj.error.value, 2);
+
+  // 4) APP-8 / WEBP-7: localReplay transfers MUST NOT emit any live bus TX
+  txCount = 0;
+  const fakeNs = dc.encodePayload('uavcan.protocol.NodeStatus', 'message', {
+    uptime_sec: 1, health: 0, mode: 0, sub_mode: 0, vendor_specific_status_code: 0,
+  }, true);
+  const nsFrames = dc.segmentTransfer({
+    type: 'uavcan.protocol.NodeStatus', transferKind: TRANSFER_MESSAGE,
+    srcNodeId: 77, priority: 24, transferId: 0, payload: fakeNs.payload, nowUs: 9_000_000n,
+  });
+  deliver({ ...nsFrames[0], dir: 'rx' }, false, { localReplay: true });
+  assert.equal(txCount, 0, 'localReplay must never transmit GetNodeInfo onto the live bus');
+
+  // 5) WEBP-8: strict buildParamUnion rejects bad inputs & preserves int64 precision
+  assert.throws(() => buildParamUnion('integer', ''));
+  assert.throws(() => buildParamUnion('integer', '7.5'));
+  assert.throws(() => buildParamUnion('integer', '1e3'));
+  assert.throws(() => buildParamUnion('real', 'not-a-number'));
+  assert.deepEqual(buildParamUnion('integer', '9007199254740993'), { integer_value: '9007199254740993' });
+  assert.deepEqual(buildParamUnion('boolean', 'false'), { boolean_value: 0 });
+  assert.deepEqual(buildParamUnion('boolean', 'true'), { boolean_value: 1 });
+
+  // 6) H4 & WEBP-21: capture vector rejects oversize payload & handles empty export
+  const emptyJson = exportCaptureJson([]);
+  assert.equal(JSON.parse(emptyJson).frame_count, 0);
+  assert.equal(exportCaptureNdjson([]).split('\n').length, 2); // header + trailing newline
+  const craftedClassic = JSON.stringify({
+    format: 'twai-bridge-capture-v1',
+    frames: [
+      { ts_us: '1000', can_id: '0x1801552A', ext: true, fd: false, dir: 'rx', data: 'AA'.repeat(20) },
+    ],
+  });
+  assert.throws(() => parseCaptureVector(craftedClassic, dc), /exceeds 8 B/);
+  const craftedFd = JSON.stringify({
+    format: 'twai-bridge-capture-v1',
+    frames: [
+      { ts_us: '2000', can_id: '0x1801552A', extended: true, canfd: true, dir: 'rx', data: 'BB'.repeat(100) },
+    ],
+  });
+  assert.throws(() => parseCaptureVector(craftedFd, dc), /exceeds 64 B/);
+
+  // 7) WEBP-15: failed IDB persist restores pending batch & preserves legacy localStorage
+  const failingBackend = {
+    async putChunk() { throw new Error('QuotaExceededError'); },
+    async deleteChunks() { throw new Error('QuotaExceededError'); },
+    async replaceAll() { throw new Error('QuotaExceededError'); },
+    async getAllChunks() { return []; },
+    async clear() {},
+  };
+  const capFail = new CaptureStore({ backend: failingBackend, legacyStorage: null, maxFrames: 500 });
+  capFail.append({ timestampUs: 1000n, canId: 0x1801552A, extended: true, canfd: false, dir: 'rx', iface: 0, data: new Uint8Array(8) });
+  await capFail.persist();
+  assert.equal(capFail._pending.length, 1, 'WEBP-15: failed IDB write must restore pending batch');
+  const legStorage = new MemoryStorage();
+  legStorage.setItem(LEGACY_STORAGE_KEY, exportCaptureNdjson(capFail.frames));
+  const capMigFail = new CaptureStore({ backend: failingBackend, legacyStorage: legStorage, maxFrames: 500 });
+  assert.equal(await capMigFail.restore(dc), 1);
+  assert.ok(legStorage.getItem(LEGACY_STORAGE_KEY), 'WEBP-15: legacy localStorage must be preserved if IDB migration fails');
+
+  // 8) APP-19: plotter auto-scale near Number.MAX_VALUE never overflows to Infinity + BigInt extraction
+  const bigRange = resolveAxisRange([-1e308, 1e308], { mode: 'auto' });
+  assert.ok(Number.isFinite(bigRange.min) && Number.isFinite(bigRange.max));
+  assert.equal(extractNumericField({ usec: 123456789n }, 'usec'), 123456789);
 });
 
 console.log(`All ${passed} capture, protocol, and bundle tests passed!`);

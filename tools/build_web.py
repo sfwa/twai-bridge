@@ -63,7 +63,11 @@ def bundle_js() -> str:
 
 
 def escape_script_inline(text: str) -> str:
-    return text.replace("</script>", "<\\/script>").replace("</SCRIPT>", "<\\/SCRIPT>")
+    # Escape closing </script (any case) and HTML comment opens <!-- inside
+    # inline <script> blocks (APP-21).
+    text = re.sub(r"</(?=[sS][cC][rR][iI][pP][tT])", "<\\/", text)
+    text = text.replace("<!--", "<\\!--")
+    return text
 
 
 def format_web_assets_header(gz_bytes: bytes, etag: str, raw_len: int, wasm_len: int) -> str:
@@ -185,14 +189,30 @@ def main() -> int:
     build_meta = detect_build_meta(args.version)
 
     # Inline WASM archive + DSDL constants + build metadata + bundled JS
-    inline_script = (
-        "<script>"
+    script_body = (
         f'window.__TWAI_WASM_B64__="{wasm_b64}";'
         f"window.__TWAI_CONSTANTS__={escape_script_inline(consts_json)};"
-        f"window.__TWAI_BUILD__={json.dumps(build_meta, separators=(',', ':'))};\n"
+        f"window.__TWAI_BUILD__={escape_script_inline(json.dumps(build_meta, separators=(',', ':')))};\n"
         f"{escape_script_inline(js_bundle)}"
-        "</script>"
     )
+    script_sha256 = base64.b64encode(hashlib.sha256(script_body.encode("utf-8")).digest()).decode("ascii")
+    csp_meta = (
+        '<meta http-equiv="Content-Security-Policy" '
+        f"content=\"default-src 'none'; script-src 'sha256-{script_sha256}' 'wasm-unsafe-eval'; "
+        "style-src 'unsafe-inline'; img-src 'self' data: blob:; "
+        "connect-src 'self' ws: wss: http: https:; "
+        "object-src 'none'; base-uri 'none'; form-action 'none';\">"
+    )
+    html_out, head_subs = re.subn(
+        r"<head>",
+        lambda _: f"<head>\n{csp_meta}",
+        html_out,
+        count=1,
+    )
+    if head_subs != 1:
+        raise SystemExit("Could not locate <head> in web/index.html")
+
+    inline_script = f"<script>{script_body}</script>"
     html_out, js_subs = re.subn(
         r'<script\s+type="module"\s+src="\.\/app\.js"\s*><\/script>',
         lambda _: inline_script,

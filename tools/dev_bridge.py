@@ -55,7 +55,7 @@ def wrap_timestamped(udp_pkt: bytes, ts_us: int | None = None, is_tx: bool = Fal
     return struct.pack("<HBBQ", BRIDGE_TS_MAGIC, meta, 0, ts_us) + udp_pkt
 
 
-def unwrap_ws_envelope(env: bytes) -> tuple[bytes, int, bool, int] | None:
+def unwrap_ws_envelope(env: bytes, allow_canfd: bool = False) -> tuple[bytes, int, bool, int] | None:
     """Validate a 0x2935 WebSocket envelope and return (inner_udp_pkt, ts_us, is_tx, iface)."""
     if len(env) < 22 or len(env) > 86:
         return None
@@ -63,8 +63,20 @@ def unwrap_ws_envelope(env: bytes) -> tuple[bytes, int, bool, int] | None:
     if magic != BRIDGE_TS_MAGIC:
         return None
     inner = env[12:]
-    inner_magic, crc = struct.unpack_from("<HH", inner, 0)
+    inner_magic, crc, flags, msg_id = struct.unpack_from("<HHHI", inner, 0)
     if inner_magic != MCAST_MAGIC or crc != crc16_ccitt_false(inner[4:]):
+        return None
+    is_fd = (flags & 0x0001) != 0
+    if is_fd and not allow_canfd:
+        return None
+    if (msg_id & (1 << 29)) != 0:
+        return None
+    is_ext = (msg_id & (1 << 31)) != 0
+    raw_id = msg_id & 0x1FFFFFFF
+    if not is_ext and raw_id > 0x7FF:
+        return None
+    data_len = len(inner) - 10
+    if not is_fd and data_len > 8:
         return None
     return inner, ts_us, bool(meta & 0x80), meta & 0x7F
 
@@ -98,8 +110,14 @@ def ws_read_frame(sock: socket.socket) -> tuple[int, bytes] | None:
     if not hdr:
         return None
     b0, b1 = hdr[0], hdr[1]
+    if (b0 & 0x70) != 0:  # RSV bits must be 0
+        return None
     opcode = b0 & 0x0F
+    if opcode not in (0x0, 0x1, 0x2, 0x8, 0x9, 0xA):
+        return None
     masked = (b1 & 0x80) != 0
+    if not masked:  # RFC 6455: client->server frames must be masked
+        return None
     length = b1 & 0x7F
     if length == 126:
         ext = recv_exact(sock, 2)
@@ -111,14 +129,15 @@ def ws_read_frame(sock: socket.socket) -> tuple[int, bytes] | None:
         if not ext:
             return None
         length = struct.unpack("!Q", ext)[0]
-    mask_key = recv_exact(sock, 4) if masked else None
-    if masked and not mask_key:
+    if length > 4096:
+        return None
+    mask_key = recv_exact(sock, 4)
+    if not mask_key:
         return None
     data = recv_exact(sock, length) if length else b""
     if data is None:
         return None
-    if masked and mask_key:
-        data = bytes(b ^ mask_key[i & 3] for i, b in enumerate(data))
+    data = bytes(b ^ mask_key[i & 3] for i, b in enumerate(data))
     return opcode, data
 
 
@@ -139,6 +158,7 @@ class DevBridgeServer:
         self._mcast_out: socket.socket | None = None
         self._mcast_addr: tuple[str, int] | None = None
 
+        self._wifi_password = "dev-local-only"
         self.config = {
             "type": "status",
             "device": "twai-bridge (dev_bridge.py)",
@@ -149,19 +169,43 @@ class DevBridgeServer:
             "udp_mcast": f"{MCAST_BASE}.{mcast_bus if mcast_bus is not None else 0}:{MCAST_PORT}",
             "transport": "udp-mcast" if mcast_bus is not None else "sim-only",
             "wifi_ssid": "twai-bridge DEV001",
-            "wifi_password": "twai-dev001",
+            "wifi_password_set": True,
+            "wifi_password_visible": False,
             "can_bitrate": 1000000,
             "can_bitrate_active": 1000000,
             "can_fd": False,
-            "node_mode": "allocator",
+            "node_mode": "static",
             "node_id": 127,
             "static_node_id": 127,
             "preferred_node_id": 0,
             "allocator_min_id": 1,
             "allocator_max_id": 125,
             "allocations": [],
-            "stats": {"rx_frames": 0, "tx_frames": 0, "bus_errors": 0, "rx_drops": 0},
+            "stats": {"rx_frames": 0, "tx_frames": 0, "bus_errors": 0, "rx_drops": 0, "tx_drops": 0, "fd_rejected": 0},
         }
+
+    def _is_allowed_origin(self, origin: str | None) -> bool:
+        if not origin:
+            return True
+        if origin in ("https://twai-bridge.e76.ch", "https://twai-bridge.e76.ch:443"):
+            return True
+        allowed_hosts = {self.host, "127.0.0.1", "localhost"}
+        for h in allowed_hosts:
+            if origin == f"http://{h}:{self.port}":
+                return True
+            if self.port == 80 and origin in (f"http://{h}", f"http://{h}:80"):
+                return True
+        return False
+
+    def _cors_headers(self, origin: str | None) -> str:
+        if origin and self._is_allowed_origin(origin):
+            return (
+                f"Access-Control-Allow-Origin: {origin}\r\n"
+                "Vary: Origin\r\n"
+                "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                "Access-Control-Allow-Headers: Content-Type\r\n"
+            )
+        return "Vary: Origin\r\n"
 
     def broadcast_ws(self, opcode: int, payload: bytes, exclude: socket.socket | None = None) -> None:
         frame = ws_encode_frame(opcode, payload)
@@ -251,25 +295,81 @@ class DevBridgeServer:
             tid = (tid + 1) & 0x1F
             self._stop.wait(1.0)
 
-    def _apply_config(self, patch: dict) -> dict:
-        for k in (
-            "node_mode", "static_node_id", "preferred_node_id",
-            "allocator_min_id", "allocator_max_id", "can_bitrate", "can_fd",
-            "wifi_ssid", "wifi_password",
+    def _apply_config(self, patch: dict) -> tuple[bool, dict | str]:
+        if not isinstance(patch, dict):
+            return False, "Invalid JSON object"
+        VALID_MODES = {"allocator", "static", "dynamic"}
+        VALID_BITRATES = {0, 125000, 250000, 500000, 1000000}
+
+        next_cfg = dict(self.config)
+        next_pw = self._wifi_password
+
+        if "node_mode" in patch:
+            m = patch["node_mode"]
+            if m not in VALID_MODES:
+                return False, "Invalid node_mode"
+            next_cfg["node_mode"] = m
+        for field, lo, hi in (
+            ("static_node_id", 1, 127),
+            ("preferred_node_id", 0, 125),
+            ("allocator_min_id", 1, 125),
+            ("allocator_max_id", 1, 125),
         ):
-            if k in patch:
-                self.config[k] = patch[k]
-        if self.config["node_mode"] == "allocator" and int(self.config["can_bitrate"]) == 0:
-            self.config["can_bitrate"] = 1000000
-        self.config["can_bitrate_active"] = (
-            1000000 if int(self.config["can_bitrate"]) == 0 else int(self.config["can_bitrate"])
+            if field in patch:
+                v = patch[field]
+                if isinstance(v, bool) or not isinstance(v, int) or v < lo or v > hi:
+                    return False, f"Invalid {field}"
+                next_cfg[field] = v
+        if next_cfg["allocator_min_id"] > next_cfg["allocator_max_id"]:
+            return False, "allocator_min_id exceeds allocator_max_id"
+        if "can_bitrate" in patch:
+            br = patch["can_bitrate"]
+            if isinstance(br, bool) or not isinstance(br, int) or br not in VALID_BITRATES:
+                return False, "Unsupported can_bitrate"
+            next_cfg["can_bitrate"] = br
+        if next_cfg["node_mode"] == "allocator" and next_cfg["can_bitrate"] == 0:
+            return False, "Auto bitrate is not permitted in allocator mode"
+        if "can_fd" in patch:
+            if patch["can_fd"] is not False:
+                return False, "CAN FD is not supported on TWAI classic hardware"
+            next_cfg["can_fd"] = False
+        if "wifi_ssid" in patch:
+            s = patch["wifi_ssid"]
+            if not isinstance(s, str) or len(s.encode("utf-8")) < 1 or len(s.encode("utf-8")) > 32:
+                return False, "wifi_ssid must be 1..32 UTF-8 bytes"
+            next_cfg["wifi_ssid"] = s
+        if "wifi_open" in patch:
+            if not isinstance(patch["wifi_open"], bool):
+                return False, "wifi_open must be boolean"
+            if patch["wifi_open"]:
+                next_pw = ""
+        if "wifi_password" in patch:
+            pw = patch["wifi_password"]
+            if not isinstance(pw, str):
+                return False, "wifi_password must be a string"
+            pw_len = len(pw.encode("utf-8"))
+            if pw_len == 0:
+                if patch.get("wifi_open") is True:
+                    next_pw = ""
+            elif pw_len < 8 or pw_len > 63:
+                return False, "wifi_password must be 8..63 UTF-8 bytes"
+            else:
+                next_pw = pw
+
+        next_cfg["wifi_password_set"] = len(next_pw) > 0
+        next_cfg["wifi_password_visible"] = False
+        next_cfg["can_bitrate_active"] = (
+            1000000 if next_cfg["can_bitrate"] == 0 else next_cfg["can_bitrate"]
         )
-        if self.config["node_mode"] in ("allocator", "static"):
-            self.config["node_id"] = int(self.config["static_node_id"])
+        if next_cfg["node_mode"] in ("allocator", "static"):
+            next_cfg["node_id"] = next_cfg["static_node_id"]
         else:
-            self.config["node_id"] = int(self.config["preferred_node_id"]) or 125
+            next_cfg["node_id"] = next_cfg["preferred_node_id"] or 125
+
+        self._wifi_password = next_pw
+        self.config = next_cfg
         self.broadcast_ws(0x1, json.dumps(self.config).encode("utf-8"))
-        return self.config
+        return True, self.config
 
     def _handle_client(self, conn: socket.socket) -> None:
         try:
@@ -292,14 +392,41 @@ class DevBridgeServer:
                     k, v = line.split(":", 1)
                     headers[k.strip().lower()] = v.strip()
 
-            clen = int(headers.get("content-length", "0") or "0")
+            raw_clen = headers.get("content-length", "")
+            if raw_clen:
+                if not raw_clen.isdigit() or int(raw_clen) > 4096:
+                    conn.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Request")
+                    return
+                clen = int(raw_clen)
+            else:
+                clen = 0
             while len(body) < clen:
                 chunk = conn.recv(clen - len(body))
                 if not chunk:
-                    break
+                    return
                 body += chunk
 
-            if path_only == "/ws" and headers.get("upgrade", "").lower() == "websocket":
+            origin = headers.get("origin")
+            if not self._is_allowed_origin(origin):
+                conn.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden")
+                return
+            cors_hdr = self._cors_headers(origin)
+
+            if method == "OPTIONS":
+                conn.sendall((
+                    "HTTP/1.1 204 No Content\r\n"
+                    f"{cors_hdr}"
+                    "Content-Length: 0\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("ascii"))
+                return
+
+            if (
+                path_only == "/ws"
+                and headers.get("upgrade", "").lower() == "websocket"
+                and "upgrade" in headers.get("connection", "").lower()
+                and headers.get("sec-websocket-key")
+            ):
                 key = headers.get("sec-websocket-key", "")
                 accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode("ascii")).digest()).decode("ascii")
                 resp = (
@@ -328,12 +455,16 @@ class DevBridgeServer:
                             if msg.get("type") == "get_status":
                                 conn.sendall(ws_encode_frame(0x1, json.dumps(self.config).encode("utf-8")))
                             elif msg.get("type") == "set_config":
-                                self._apply_config(msg)
+                                ok, res = self._apply_config(msg)
+                                if not ok:
+                                    err_msg = json.dumps({"type": "error", "error": res}).encode("utf-8")
+                                    conn.sendall(ws_encode_frame(0x1, err_msg))
                         except Exception:
-                            pass
+                            conn.sendall(ws_encode_frame(0x1, b'{"type":"error","error":"Invalid JSON"}'))
                     elif opcode == 0x2:  # binary 0x2935 WebSocket envelope from browser
-                        unwrapped = unwrap_ws_envelope(payload)
+                        unwrapped = unwrap_ws_envelope(payload, allow_canfd=bool(self.config.get("can_fd")))
                         if unwrapped is None:
+                            self.config["stats"]["fd_rejected"] += 1
                             continue
                         inner_udp, _ts_us, _is_tx, iface = unwrapped
                         self.config["stats"]["tx_frames"] += 1
@@ -347,7 +478,7 @@ class DevBridgeServer:
                         self.broadcast_ws(0x2, wrap_timestamped(inner_udp, is_tx=True, iface=iface), exclude=conn)
                 return
 
-            if path_only in ("/", "/index.html"):
+            if path_only in ("/", "/index.html") and method in ("GET", "HEAD"):
                 accept_enc = headers.get("accept-encoding", "")
                 if "gzip" in accept_enc:
                     payload = self.asset_gz_bytes
@@ -355,33 +486,52 @@ class DevBridgeServer:
                 else:
                     payload = self.asset_raw_bytes
                     enc_hdr = ""
-                resp = (
+                resp_hdr = (
                     "HTTP/1.1 200 OK\r\n"
                     "Content-Type: text/html; charset=utf-8\r\n"
                     f"{enc_hdr}"
+                    "Cache-Control: no-cache\r\n"
                     f'ETag: "{self.etag}"\r\n'
                     f"Content-Length: {len(payload)}\r\n"
                     "Connection: close\r\n\r\n"
-                ).encode("ascii") + payload
-                conn.sendall(resp)
+                ).encode("ascii")
+                conn.sendall(resp_hdr if method == "HEAD" else resp_hdr + payload)
                 return
 
-            if path_only == "/api/status" and method == "GET":
+            if path_only == "/api/status" and method in ("GET", "HEAD"):
                 out = json.dumps(self.config).encode("utf-8")
-                conn.sendall((
+                resp_hdr = (
                     "HTTP/1.1 200 OK\r\n"
                     "Content-Type: application/json\r\n"
+                    f"{cors_hdr}"
+                    "Cache-Control: no-cache\r\n"
                     f"Content-Length: {len(out)}\r\n"
                     "Connection: close\r\n\r\n"
-                ).encode("ascii") + out)
+                ).encode("ascii")
+                conn.sendall(resp_hdr if method == "HEAD" else resp_hdr + out)
                 return
 
             if path_only == "/api/config" and method == "POST":
-                patch = json.loads(body.decode("utf-8") or "{}")
-                out = json.dumps(self._apply_config(patch)).encode("utf-8")
+                try:
+                    patch = json.loads(body.decode("utf-8") or "{}")
+                except Exception:
+                    patch = None
+                ok, res = self._apply_config(patch)
+                if not ok:
+                    out = json.dumps({"error": res}).encode("utf-8")
+                    conn.sendall((
+                        "HTTP/1.1 400 Bad Request\r\n"
+                        "Content-Type: application/json\r\n"
+                        f"{cors_hdr}"
+                        f"Content-Length: {len(out)}\r\n"
+                        "Connection: close\r\n\r\n"
+                    ).encode("ascii") + out)
+                    return
+                out = json.dumps(res).encode("utf-8")
                 conn.sendall((
                     "HTTP/1.1 200 OK\r\n"
                     "Content-Type: application/json\r\n"
+                    f"{cors_hdr}"
                     f"Content-Length: {len(out)}\r\n"
                     "Connection: close\r\n\r\n"
                 ).encode("ascii") + out)

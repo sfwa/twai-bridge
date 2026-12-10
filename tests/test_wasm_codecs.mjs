@@ -247,6 +247,39 @@ await test('YAML formatter emits enum annotations and readable ASCII byte arrays
   });
   assert.match(yaml, /health: 1\s+# HEALTH_WARNING/);
   assert.match(yaml, /mode: 3\s+# MODE_SOFTWARE_UPDATE/);
+  // DSDL-9: enum annotations must appear on the exact field line with clean newlines
+  assert.ok(yaml.includes('\n'));
+});
+
+await test('H4, DSDL-8, DSDL-12: bounds checks reject oversize payloads, null DTIDs, and 0x-prefixed hex decodes', () => {
+  // DSDL-12: hexToBytes strips optional 0x prefix
+  assert.equal(bytesToHex(hexToBytes('0xDEADBEEF')), 'DEADBEEF');
+  assert.equal(bytesToHex(hexToBytes('0X01 02 03')), '010203');
+
+  // H4: oversize payloads must fail cleanly without corrupting WASM scratch buffers
+  const huge = new Uint8Array(200).fill(0xAA);
+  assert.throws(() => dc.udpPack({ canId: 0x1801552A, extended: true, canfd: false, data: new Uint8Array(16) }));
+  assert.throws(() => dc.udpPack({ canId: 0x1801552A, extended: true, canfd: true, data: huge }));
+  assert.throws(() => dc.wsPack({ canId: 0x1801552A, extended: true, canfd: true, data: huge }));
+  assert.deepEqual(dc.rxFrame({ canId: 0x1801552A, extended: true, canfd: true, data: huge, timestampUs: 1000n }).transfers, []);
+  assert.deepEqual(dc.rxFrame({ canId: 0x1801552A, extended: true, canfd: false, data: new Uint8Array(16), timestampUs: 1000n }).transfers, []);
+
+  // Verify WASM codecs remain intact after rejected oversize inputs
+  const okUdp = dc.udpPack({ canId: 0x1801552A, extended: true, canfd: false, data: hexToBytes('01020304050607C0') });
+  assert.equal(dc.udpUnpack(okUdp).ok, true);
+
+  // DSDL-8: type without a default DTID cannot be segmented into CAN frames
+  const noDtid = dc.schema.types.find((t) => t.dtid === null || t.dtid === undefined);
+  assert.ok(noDtid, 'expected at least one nested/unassigned DSDL type without default DTID');
+  assert.throws(() => dc.segmentTransfer({
+    type: noDtid,
+    transferKind: TRANSFER_MESSAGE,
+    srcNodeId: 126,
+    priority: 16,
+    transferId: 0,
+    payload: new Uint8Array(0),
+    nowUs: 1000n,
+  }), /default data type ID/i);
 });
 
 console.log(`All ${passed} WASM codec & transport tests passed!`);

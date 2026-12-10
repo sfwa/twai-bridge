@@ -40,7 +40,9 @@
 #define LWIP_NETIF_LINK_CALLBACK 0
 #define LWIP_CHECKSUM_ON_COPY 1
 #define LWIP_STATS 0
-#define LWIP_DEBUG 0
+// Note: lwIP tests `#ifdef LWIP_DEBUG`, so leave LWIP_DEBUG undefined.
+#define IP_REASSEMBLY 0
+#define IP_FRAG 0
 #define LWIP_PROVIDE_ERRNO 1
 
 // Memory sizing (static pools, zero heap outside lwIP's fixed mem_ram arena)

@@ -19,7 +19,7 @@ namespace twai_bridge {
 
 class SerialBridge {
  public:
-  static constexpr size_t kTxRingBytes = 2048U;
+  static constexpr size_t kTxRingBytes = 4096U;
 
   using ControlJsonCb = void (*)(const char* json, size_t len, void* ctx);
   using CanEnvelopeCb = void (*)(const uint8_t* env, size_t len, void* ctx);
@@ -51,7 +51,7 @@ class SerialBridge {
   size_t tx_head_ = 0U;
   size_t tx_tail_ = 0U;
   size_t tx_count_ = 0U;
-  uint8_t tx_scratch_[1600]{};
+  uint8_t tx_scratch_[3840]{};
 };
 
 }  // namespace twai_bridge

@@ -1,10 +1,11 @@
 // Zero-heap lwIP raw TCP HTTP/1.1 + WebSocket server on port 80:
-//   - GET / & /index.html  : zero-copy flash streaming of dist/web_assets.h
-//                            (Content-Encoding: gzip, ETag, 304 Not Modified)
-//   - GET /api/status      : bridge JSON status
-//   - POST /api/config     : apply + persist BridgeConfig JSON patch
-//   - GET /ws (Upgrade)    : RFC 6455 WebSocket carrying JSON status/control
-//                            (opcode 0x1) + 0x2935 binary CAN envelopes (0x2)
+//   - GET/HEAD / & /index.html : zero-copy flash streaming of dist/web_assets.h
+//                                (Content-Encoding: gzip, ETag, 304 Not Modified)
+//   - GET/HEAD /api/status     : bridge JSON status (no plaintext wifi_password)
+//   - POST /api/config         : apply + persist BridgeConfig JSON patch
+//   - GET /ws (Upgrade)        : RFC 6455 WebSocket carrying JSON status/control
+//                                (opcode 0x1) + 0x2935 binary CAN envelopes (0x2)
+//   - Origin allowlist         : https://twai-bridge.e76.ch or http://<ap_ip>
 #pragma once
 
 #include <cstddef>
@@ -18,6 +19,9 @@ namespace twai_bridge {
 class HttpWsServer {
  public:
   static constexpr size_t kMaxConns = 6U;
+  // Cap per-WS-client queued bytes for live CAN broadcasts so a stalled client
+  // never exhausts lwIP's global TCP segment pool (H12 / NET-5).
+  static constexpr u16_t kWsMaxBufferedBytes = 3072U;
 
   using FormatStatusFn = size_t (*)(char* out, size_t cap, void* ctx);
   using ApplyConfigFn = bool (*)(const char* json, size_t len, void* ctx);
@@ -31,7 +35,7 @@ class HttpWsServer {
     void* ctx = nullptr;
   };
 
-  bool start(uint16_t port, const Callbacks& cb);
+  bool start(uint16_t port, const uint8_t ap_ip[4], const Callbacks& cb);
   void stop();
 
   void broadcast_ws_text(const char* json, size_t len, int exclude_slot = -1);
@@ -62,6 +66,8 @@ class HttpWsServer {
     size_t rx_len = 0U;
     size_t asset_offset = 0U;
     uint8_t idle_ticks = 0U;
+    uint8_t ws_stall_ticks = 0U;
+    bool ws_ping_sent = false;
   };
 
   static err_t on_accept(void* arg, struct tcp_pcb* newpcb, err_t err);
@@ -77,19 +83,25 @@ class HttpWsServer {
   void pump_asset_chunk(ConnSlot& slot);
   void send_http_response(ConnSlot& slot, const char* status_line,
                           const char* content_type, const char* body,
-                          size_t body_len);
+                          size_t body_len, const char* allow_origin = nullptr,
+                          bool head_only = false);
   bool send_ws_frame(ConnSlot& slot, uint8_t opcode, const uint8_t* payload,
-                     size_t len);
+                     size_t len, bool is_live_stream = false);
 
   struct tcp_pcb* listen_pcb_ = nullptr;
+  uint8_t ap_ip_[4]{10, 65, 82, 1};
   Callbacks cb_{};
   ConnSlot slots_[kMaxConns]{};
+  // Tracks whether `tcp_abort(pcb)` ran for the active lwIP callback PCB so
+  // `on_recv` / `on_sent` / `on_poll` strictly return `ERR_ABRT` (NET-4).
+  struct tcp_pcb* active_cb_pcb_ = nullptr;
+  bool active_cb_aborted_ = false;
   uint32_t http_req_count_ = 0U;
   uint32_t http_asset_bytes_tx_ = 0U;
   uint32_t ws_rx_count_ = 0U;
   uint32_t ws_tx_count_ = 0U;
-  char json_scratch_[1792]{};
-  uint8_t ws_tx_scratch_[1856]{};
+  char json_scratch_[3584]{};
+  uint8_t ws_tx_scratch_[3648]{};
 };
 
 }  // namespace twai_bridge

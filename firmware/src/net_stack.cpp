@@ -157,7 +157,7 @@ bool NetStack::init(WifiAp& ap, const uint8_t ap_ip[4],
   hcb.apply_config = cb.apply_config;
   hcb.on_can_envelope = cb.on_ws_can_envelope;
   hcb.ctx = cb.ctx;
-  if (!http_ws_.start(http_port, hcb)) return false;
+  if (!http_ws_.start(http_port, ap_ip, hcb)) return false;
 
   // DroneCAN Chapter 4.2 UDP multicast bridge on 239.65.82.<bus>:57732.
   if (!udp_bridge_.start(&netif_, mcast_bus, udp_port, cb.on_udp_can, cb.ctx)) {

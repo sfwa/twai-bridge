@@ -49,9 +49,33 @@ export function paramValueToDisplay(valUnion) {
 }
 
 export function buildParamUnion(type, rawVal) {
-  if (type === 'integer') return { integer_value: parseInt(String(rawVal), 10) || 0 };
-  if (type === 'real') return { real_value: Number(rawVal) || 0 };
-  if (type === 'boolean') return { boolean_value: (rawVal === true || rawVal === 'true' || rawVal === 1 || rawVal === '1') ? 1 : 0 };
+  if (type === 'integer') {
+    const s = String(rawVal ?? '').trim();
+    if (!/^-?\d+$/.test(s)) {
+      throw new Error(`Invalid integer parameter value "${rawVal}"`);
+    }
+    const bi = BigInt(s);
+    if (bi < -9223372036854775808n || bi > 9223372036854775807n) {
+      throw new Error(`Integer value "${s}" out of int64 range`);
+    }
+    const n = Number(s);
+    // Preserve full int64 precision outside IEEE-754 safe integer range (WEBP-8).
+    return { integer_value: Number.isSafeInteger(n) ? n : s };
+  }
+  if (type === 'real') {
+    const s = String(rawVal ?? '').trim();
+    if (!s) throw new Error('Real parameter value cannot be blank');
+    const n = Number(s);
+    if (!Number.isFinite(n)) {
+      throw new Error(`Invalid numeric parameter value "${rawVal}"`);
+    }
+    return { real_value: n };
+  }
+  if (type === 'boolean') {
+    if (rawVal === true || rawVal === 'true' || rawVal === 1 || rawVal === '1') return { boolean_value: 1 };
+    if (rawVal === false || rawVal === 'false' || rawVal === 0 || rawVal === '0') return { boolean_value: 0 };
+    throw new Error(`Invalid boolean parameter value "${rawVal}"`);
+  }
   if (type === 'string') return { string_value: utf8ToBytes(rawVal) };
   return { empty: {} };
 }
@@ -60,7 +84,7 @@ export class DroneCanProtocolManager {
   constructor(wasm, { sendTransfer, getLocalNodeId, onUpdate }) {
     this.wasm = wasm;
     this.sendTransfer = sendTransfer;
-    this.getLocalNodeId = getLocalNodeId || (() => 127);
+    this.getLocalNodeId = getLocalNodeId || (() => 126);
     this.onUpdate = onUpdate || (() => {});
 
     this.nodes = new Map(); // nodeId -> { nodeId, status, info, lastSeenMs, retries, lastReqMs, params: [] }
@@ -160,9 +184,18 @@ export class DroneCanProtocolManager {
     });
   }
 
-  onDecodedTransfer(transfer, decoded, nowMs = Date.now()) {
+  onDecodedTransfer(transfer, decoded, nowMs = Date.now(), { localReplay = false } = {}) {
     if (!decoded || !decoded.ok) return;
     const name = decoded.type.name;
+
+    // APP-8 / WEBP-7: "Local Sniffer Playback (Offline Safe)" must NEVER emit
+    // live bus requests/responses or merge replayed nodes into live tables.
+    if (localReplay) {
+      if (name === 'uavcan.protocol.debug.LogMessage' && transfer.transferKind === TRANSFER_MESSAGE) {
+        this._handleLogMessage(transfer, decoded.value, nowMs);
+      }
+      return;
+    }
 
     // Resolve any matching pending service response addressed to us.
     if (transfer.transferKind === TRANSFER_RESPONSE && transfer.destination === this.getLocalNodeId()) {
@@ -242,8 +275,9 @@ export class DroneCanProtocolManager {
           this.fw.sawUpdateMode = true;
           this._fwLog(`Node ${nodeId} entered MODE_SOFTWARE_UPDATE`);
         }
-      } else if (msg.mode === 0 && (this.fw.sawUpdateMode || this.fw.imageReadOk)) {
+      } else if (msg.mode === 0 && (this.fw.sawUpdateMode || (this.fw.imageReadOk && this.fw.bytes && this.fw.readOffset >= this.fw.bytes.length))) {
         this.fw.active = false;
+        this.fw.bytes = null;
         this.fw.state = 'done';
         this.fw.message = `Firmware update complete — node ${nodeId} returned to MODE_OPERATIONAL`;
         this._fwLog(this.fw.message);
@@ -327,6 +361,7 @@ export class DroneCanProtocolManager {
     this.onUpdate('params');
 
     const params = [];
+    entry.paramsTruncated = false;
     for (let idx = 0; idx < 512; idx++) {
       let res = null;
       for (let attempt = 0; attempt < 3 && !res; attempt++) {
@@ -361,6 +396,7 @@ export class DroneCanProtocolManager {
       entry.params = params.slice();
       if (onProgress) onProgress(p);
       this.onUpdate('params');
+      if (idx === 511) entry.paramsTruncated = true;
     }
     entry.paramsLoading = false;
     this.onUpdate('params');
@@ -406,11 +442,18 @@ export class DroneCanProtocolManager {
     if (!localId) {
       throw new Error('Local node ID must be non-zero to serve firmware files');
     }
-    const cleanName = String(filename || 'firmware.bin').split(/[\\/]/).pop().slice(0, 200);
+    const nid = Number(targetNodeId);
+    if (!Number.isInteger(nid) || nid < 1 || nid > 127) {
+      throw new Error(`Invalid target node ID "${targetNodeId}" (must be an integer 1..127)`);
+    }
+    if (nid === localId) {
+      throw new Error(`Target node ID ${nid} matches the GUI local node ID`);
+    }
+    const cleanName = String(filename || 'firmware.bin').split(/[\\/]/).pop().slice(0, 40);
     this.fw = {
       active: true,
       state: 'requesting',
-      targetNodeId: Number(targetNodeId),
+      targetNodeId: nid,
       filename: cleanName,
       bytes: bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes),
       readOffset: 0,
@@ -420,7 +463,7 @@ export class DroneCanProtocolManager {
       startedAtMs: Date.now(),
       sawUpdateMode: false,
       imageReadOk: false,
-      message: `Requesting BeginFirmwareUpdate on node ${targetNodeId}...`,
+      message: `Requesting BeginFirmwareUpdate on node ${nid}...`,
       log: [],
     };
     this._fwLog(`Staged ${cleanName} (${this.fw.bytes.length} B) on FileServer (node ${localId})`);
@@ -428,9 +471,9 @@ export class DroneCanProtocolManager {
 
     let accepted = false;
     for (let attempt = 1; attempt <= 5 && this.fw.active; attempt++) {
-      this._fwLog(`Sending BeginFirmwareUpdate.Request to node ${targetNodeId} (attempt ${attempt}/5)...`);
+      this._fwLog(`Sending BeginFirmwareUpdate.Request to node ${nid} (attempt ${attempt}/5)...`);
       this.onUpdate('firmware');
-      const res = await this.sendServiceRequest('uavcan.protocol.file.BeginFirmwareUpdate', targetNodeId, {
+      const res = await this.sendServiceRequest('uavcan.protocol.file.BeginFirmwareUpdate', nid, {
         source_node_id: localId,
         image_file_remote_path: { path: utf8ToBytes(cleanName) },
       }, { priority: 16, timeoutMs: 1200 });
@@ -443,14 +486,15 @@ export class DroneCanProtocolManager {
       if (err === 0 || err === 2) { // ERROR_OK or ERROR_IN_PROGRESS
         accepted = true;
         this.fw.state = 'updating';
-        this.fw.message = `Node ${targetNodeId} accepted update; serving ${cleanName}...`;
+        this.fw.message = `Node ${nid} accepted update; serving ${cleanName}...`;
         this._fwLog(`Accepted (error=${err}). Waiting for uavcan.protocol.file.Read requests...`);
         this.onUpdate('firmware');
         break;
       }
       this.fw.active = false;
+      this.fw.bytes = null;
       this.fw.state = 'failed';
-      this.fw.message = `Node ${targetNodeId} refused update (error ${err}${errMsg ? ': ' + errMsg : ''})`;
+      this.fw.message = `Node ${nid} refused update (error ${err}${errMsg ? ': ' + errMsg : ''})`;
       this._fwLog(this.fw.message);
       this.onUpdate('firmware');
       return false;
@@ -458,8 +502,9 @@ export class DroneCanProtocolManager {
 
     if (!accepted && this.fw.active) {
       this.fw.active = false;
+      this.fw.bytes = null;
       this.fw.state = 'failed';
-      this.fw.message = `Node ${targetNodeId} did not answer BeginFirmwareUpdate`;
+      this.fw.message = `Node ${nid} did not answer BeginFirmwareUpdate`;
       this._fwLog(this.fw.message);
       this.onUpdate('firmware');
       return false;
@@ -468,8 +513,10 @@ export class DroneCanProtocolManager {
   }
 
   abortFirmwareUpdate(reason = 'Aborted by user') {
-    if (this.fw.active) {
-      this.fw.active = false;
+    const wasActive = this.fw.active || this.fw.bytes !== null;
+    this.fw.active = false;
+    this.fw.bytes = null;
+    if (wasActive) {
       this.fw.state = 'failed';
       this.fw.message = reason;
       this._fwLog(reason);
@@ -479,13 +526,16 @@ export class DroneCanProtocolManager {
 
   _handleFileGetInfo(transfer, req) {
     const reqPath = bytesToUtf8(req.path?.path);
-    if (this.fw.bytes && (reqPath === this.fw.filename || reqPath.endsWith('/' + this.fw.filename))) {
+    // H8: serve ONLY while an update is active AND only to the target node.
+    if (this.fw.active && this.fw.bytes && transfer.source === this.fw.targetNodeId &&
+        (reqPath === this.fw.filename || reqPath.endsWith('/' + this.fw.filename))) {
       this.fw.getInfoHits++;
       this._fwLog(`file.GetInfo("${reqPath}") from node ${transfer.source} -> ${this.fw.bytes.length} B`);
       this.sendServiceResponse('uavcan.protocol.file.GetInfo', transfer, {
         size: this.fw.bytes.length,
         error: { value: 0 },
-        entry_type: { flags: 1 | 4 }, // FLAG_FILE | FLAG_READABLE
+        // WEBP-11: FLAG_FILE (1) | FLAG_READABLE (8) = 9 (bit 4 is FLAG_SYMLINK).
+        entry_type: { flags: 1 | 8 },
       });
       this.onUpdate('firmware');
     } else {
@@ -500,7 +550,9 @@ export class DroneCanProtocolManager {
   _handleFileRead(transfer, req) {
     const reqPath = bytesToUtf8(req.path?.path);
     const offset = Number(req.offset) || 0;
-    if (this.fw.bytes && (reqPath === this.fw.filename || reqPath.endsWith('/' + this.fw.filename))) {
+    // H8: serve ONLY while an update is active AND only to the target node.
+    if (this.fw.active && this.fw.bytes && transfer.source === this.fw.targetNodeId &&
+        (reqPath === this.fw.filename || reqPath.endsWith('/' + this.fw.filename))) {
       const chunk = offset >= this.fw.bytes.length
         ? new Uint8Array(0)
         : this.fw.bytes.subarray(offset, Math.min(this.fw.bytes.length, offset + 256));
@@ -512,12 +564,10 @@ export class DroneCanProtocolManager {
       this.fw.chunksServed++;
       this.fw.readOffset = Math.max(this.fw.readOffset, offset + chunk.length);
       this.fw.bytesServed += chunk.length;
-      if (this.fw.active && this.fw.targetNodeId === transfer.source) {
-        const pct = this.fw.bytes.length ? Math.min(100, (this.fw.readOffset * 100) / this.fw.bytes.length) : 100;
-        this.fw.message = `Flashing node ${transfer.source}: ${this.fw.readOffset} / ${this.fw.bytes.length} B (${pct.toFixed(1)}%)`;
-        if (this.fw.chunksServed === 1 || chunk.length < 256 || this.fw.chunksServed % 8 === 0) {
-          this._fwLog(`file.Read @ ${offset} (+${chunk.length} B) -> ${pct.toFixed(1)}%`);
-        }
+      const pct = this.fw.bytes.length ? Math.min(100, (this.fw.readOffset * 100) / this.fw.bytes.length) : 100;
+      this.fw.message = `Flashing node ${transfer.source}: ${this.fw.readOffset} / ${this.fw.bytes.length} B (${pct.toFixed(1)}%)`;
+      if (this.fw.chunksServed === 1 || chunk.length < 256 || this.fw.chunksServed % 8 === 0) {
+        this._fwLog(`file.Read @ ${offset} (+${chunk.length} B) -> ${pct.toFixed(1)}%`);
       }
       this.onUpdate('firmware');
     } else {
@@ -549,11 +599,12 @@ export class DemoBusSimulator {
       udp_mcast: '239.65.82.0:57732',
       transport: 'demo-in-browser',
       wifi_ssid: 'twai-bridge DEMO01',
-      wifi_password: 'twai-demo01',
+      wifi_password_set: true,
+      wifi_password_visible: false,
       can_bitrate: 1000000,
       can_bitrate_active: 1000000,
       can_fd: false,
-      node_mode: 'allocator',
+      node_mode: 'static',
       node_id: 127,
       static_node_id: 127,
       preferred_node_id: 0,
@@ -562,6 +613,16 @@ export class DemoBusSimulator {
     };
 
     this.nodes = {
+      127: {
+        id: 127,
+        name: 'org.sfwa.twai_bridge',
+        swMajor: 0, swMinor: 1, vcs: 0x00000000, crc: '0',
+        hwMajor: 1, hwMinor: 0,
+        uid: [0x53, 0x46, 0x57, 0x41, 0x00, 0x42, 0x52, 0x49, 0x44, 0x47, 0x45, 0x00, 0x00, 0x00, 0x00, 0x7F],
+        health: 0, mode: 0, vssc: 0, uptime: 12,
+        params: [],
+        ota: null,
+      },
       42: {
         id: 42,
         name: 'org.sfwa.airspeed',

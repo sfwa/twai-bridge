@@ -286,17 +286,19 @@ async function boot() {
   }
 
   const state = {
-    localNodeId: 127,
+    localNodeId: 126,
     connMode: 'disconnected',
     recentTargets: [],
     grantedSerialPorts: [],
     bridgeStatus: null,
     activeTab: 'monitor',
     monPaused: false,
+    monPointerDown: false,
     monView: 'frames', // 'frames' | 'transfers'
     dissectorTab: 'decoded', // 'decoded' | 'encoded'
     selectedRow: null, // { kind: 'frame'|'transfer', item }
     selectedNodeId: null,
+    renderedParamsNodeId: null,
     autoScrolling: false,
     rxCount: 0,
     txCount: 0,
@@ -307,10 +309,19 @@ async function boot() {
     fpsHistory: new Array(60).fill(0),
     dirtyMonitor: false,
     dirtyNodes: false,
+    dirtyParams: false,
     dirtyBridge: false,
     dirtyLogs: false,
     dirtyCapture: false,
     dirtyPlot: false,
+    bridgeDirtyFields: new Set(),
+    pendingBridgeApply: false,
+    bridgeClock: {
+      anchored: false,
+      anchorBridgeUs: 0n,
+      anchorPerfMs: 0,
+      anchorHostUs: 0n,
+    },
     stagedFw: null, // { name, bytes }
     injTypeName: 'uavcan.protocol.NodeStatus',
     injPart: 'message',
@@ -323,10 +334,73 @@ async function boot() {
     plotPaused: false,
   };
 
+  const utf8Encoder = new TextEncoder();
+  const utf8ByteLen = (s) => utf8Encoder.encode(String(s || '')).length;
+
   let suppressConfigSave = false;
   let configSaveTimer = null;
   let scheduleConfigSave = () => {};
-  let preserveSavedBridgeForm = false;
+
+  function resetBridgeClock() {
+    state.bridgeClock.anchored = false;
+    state.bridgeClock.anchorBridgeUs = 0n;
+    state.bridgeClock.anchorPerfMs = 0;
+    state.bridgeClock.anchorHostUs = 0n;
+  }
+
+  function anchorBridgeClock(rawTsUs) {
+    const ts = typeof rawTsUs === 'bigint' ? rawTsUs : BigInt(Math.max(0, Math.floor(Number(rawTsUs) || 0)));
+    if (ts <= 0n) return;
+    if (!state.bridgeClock.anchored) {
+      state.bridgeClock.anchored = true;
+      state.bridgeClock.anchorBridgeUs = ts;
+      state.bridgeClock.anchorPerfMs = performance.now();
+      state.bridgeClock.anchorHostUs = BigInt(Date.now()) * 1000n;
+    } else {
+      // Re-anchor smoothly if bridge rebooted (large backward timestamp jump).
+      const est = getBridgeClockUs();
+      if (ts + 5000000n < est) {
+        state.bridgeClock.anchorBridgeUs = ts;
+        state.bridgeClock.anchorPerfMs = performance.now();
+        state.bridgeClock.anchorHostUs = BigInt(Date.now()) * 1000n;
+      }
+    }
+  }
+
+  function getBridgeClockUs() {
+    if (!state.bridgeClock.anchored) {
+      return BigInt(Date.now()) * 1000n;
+    }
+    const elapsedUs = BigInt(Math.max(0, Math.round((performance.now() - state.bridgeClock.anchorPerfMs) * 1000)));
+    return state.bridgeClock.anchorBridgeUs + elapsedUs;
+  }
+
+  function toHostDisplayUs(rawBridgeTsUs) {
+    const ts = typeof rawBridgeTsUs === 'bigint' ? rawBridgeTsUs : BigInt(Math.max(0, Math.floor(Number(rawBridgeTsUs) || 0)));
+    if (ts > 1000000000000000n) return ts; // Already Unix epoch microseconds (e.g. Demo Bus / dev_bridge)
+    if (!state.bridgeClock.anchored) return BigInt(Date.now()) * 1000n;
+    const delta = ts - state.bridgeClock.anchorBridgeUs;
+    const mapped = state.bridgeClock.anchorHostUs + delta;
+    return mapped >= 0n ? mapped : BigInt(Date.now()) * 1000n;
+  }
+
+  function bridgeSupportsCanFd() {
+    if (state.connMode === 'demo' || state.connMode === 'offline') return true;
+    return Boolean(state.bridgeStatus?.can_fd);
+  }
+
+  function getInjectorFormatOptions() {
+    return bridgeSupportsCanFd()
+      ? INJ_FORMAT_OPTIONS
+      : INJ_FORMAT_OPTIONS.filter((o) => o.value === 'classic');
+  }
+
+  function stopAllInjectorJobs() {
+    if (state.injJobs.size === 0) return;
+    for (const j of state.injJobs.values()) clearInterval(j.timer);
+    state.injJobs.clear();
+    renderPeriodicJobs();
+  }
 
   const savedConfig = loadConfigFromStorage();
   const capture = new CaptureStore({
@@ -353,7 +427,15 @@ async function boot() {
     canfd,
     payload,
   }) => {
-    const nowUs = BigInt(Date.now()) * 1000n;
+    // CORE-6: never count or echo frames while disconnected.
+    if (!transport || transport.mode === 'disconnected' || transport.mode === 'connecting') {
+      return [];
+    }
+    // C5: refuse CAN FD injections onto classic-only bridges.
+    if (canfd && !bridgeSupportsCanFd()) {
+      throw new Error('Connected bridge only supports Classic CAN (CAN FD disabled)');
+    }
+    const nowUs = getBridgeClockUs();
     const txFrames = wasm.segmentTransfer({
       type,
       transferKind,
@@ -365,8 +447,9 @@ async function boot() {
       payload,
       nowUs,
     });
-    for (const f of txFrames) {
-      transport.sendFrame(f);
+
+    const emitOne = (f) => {
+      if (!transport.sendFrame(f)) return false;
       ingestFrame({
         timestampUs: f.timestampUs,
         canId: f.canId,
@@ -377,6 +460,35 @@ async function boot() {
         data: f.data,
         udp: f.udp,
       }, { fromTx: true });
+      return true;
+    };
+
+    // H9: pace large multi-frame bursts (e.g. 38-frame 256 B file.Read replies)
+    // across bitrate-aware batches so the ESP32-C3 CAN TX ring never overflows.
+    const isHardwareLink = transport.mode === 'connected' || transport.mode === 'serial';
+    if (isHardwareLink && txFrames.length > 8) {
+      const batchSize = 8;
+      const bitrate = Math.max(125000, getActiveCanBitrate() || 1000000);
+      const batchDelayMs = Math.max(4, Math.ceil((batchSize * 135 * 1000) / bitrate));
+      const modeSnapshot = transport.mode;
+      const hostSnapshot = transport.host;
+      let idx = 0;
+      const pumpBatch = () => {
+        if (transport.mode !== modeSnapshot || transport.host !== hostSnapshot) return;
+        const end = Math.min(txFrames.length, idx + batchSize);
+        for (; idx < end; idx++) {
+          emitOne(txFrames[idx]);
+        }
+        if (idx < txFrames.length) {
+          setTimeout(pumpBatch, batchDelayMs);
+        }
+      };
+      pumpBatch();
+      return txFrames;
+    }
+
+    for (const f of txFrames) {
+      emitOne(f);
     }
     return txFrames;
   };
@@ -386,8 +498,12 @@ async function boot() {
     getLocalNodeId: () => state.localNodeId,
     onUpdate: (what) => {
       if (what === 'firmware') renderFirmwarePanel();
-      if (what === 'nodes' || what === 'params' || what === 'reset') {
+      if (what === 'nodes' || what === 'reset') {
         state.dirtyNodes = true;
+      }
+      if (what === 'params' || what === 'reset') {
+        state.dirtyNodes = true;
+        state.dirtyParams = true;
       }
       if (what === 'allocations' || what === 'reset') {
         state.dirtyBridge = true;
@@ -403,6 +519,15 @@ async function boot() {
     onStatus: (status) => {
       state.bridgeStatus = status;
       syncBridgeStatusUI(status);
+      if (state.pendingBridgeApply) {
+        state.pendingBridgeApply = false;
+        const br = Number(status.can_bitrate);
+        toast(`Applied bridge config (${status.node_mode}, ${br === 0 ? 'auto baud' : br + ' bit/s'})`, 'ok');
+      }
+    },
+    onControlError: (errMsg) => {
+      state.pendingBridgeApply = false;
+      toast(`Bridge rejected config: ${errMsg}`, 'err');
     },
     onStateChange: (info) => updateConnectionUI(info),
     onError: (msg) => toast(msg, 'err'),
@@ -410,12 +535,18 @@ async function boot() {
 
   const replay = new ReplayController({
     onEmitFrame: (frame, target) => {
-      const nowUs = BigInt(Date.now()) * 1000n;
+      const nowUs = target === 'tx' ? getBridgeClockUs() : BigInt(Date.now()) * 1000n;
       const udp = frame.udp && frame.udp.length
         ? frame.udp
         : wasm.udpPack({ canId: frame.canId, extended: frame.extended, canfd: frame.canfd, data: frame.data });
       if (target === 'tx') {
-        transport.sendFrame({ ...frame, timestampUs: nowUs });
+        if (frame.canfd && !bridgeSupportsCanFd()) {
+          toast('Skipped CAN FD replay frame on classic-only bridge', 'err');
+          return;
+        }
+        if (!transport.sendFrame({ ...frame, timestampUs: nowUs })) {
+          return;
+        }
       }
       ingestFrame({
         ...frame,
@@ -562,10 +693,10 @@ async function boot() {
   const cfgNodeModeCombo = new SearchCombobox($('cfg-node-mode-combo'), {
     selectOnly: true,
     ariaLabel: 'Bridge DroneCAN role',
-    initialValue: 'allocator',
+    initialValue: 'static',
     getOptions: () => BRIDGE_MODE_OPTIONS,
     onChange: () => {
-      preserveSavedBridgeForm = true;
+      state.bridgeDirtyFields.add('node_mode');
       syncBitrateOptionsForRole();
       scheduleConfigSave();
     },
@@ -578,7 +709,10 @@ async function boot() {
     getOptions: () => (cfgNodeModeCombo.getValue() === 'allocator'
       ? BRIDGE_BITRATE_OPTIONS_BASE
       : BRIDGE_BITRATE_OPTIONS_AUTO),
-    onChange: () => { preserveSavedBridgeForm = true; scheduleConfigSave(); },
+    onChange: () => {
+      state.bridgeDirtyFields.add('can_bitrate');
+      scheduleConfigSave();
+    },
   });
 
   const logNodeCombo = new SearchCombobox($('log-node-combo'), {
@@ -607,9 +741,9 @@ async function boot() {
 
   const fwTargetCombo = new SearchCombobox($('fw-target-combo'), {
     mode: 'single',
-    placeholder: 'Search node by ID or name…',
+    placeholder: 'Select target node ID (1–127)…',
     ariaLabel: 'Firmware update target node ID',
-    initialValue: '42',
+    initialValue: '',
     getOptions: () => getNodeOptions(),
     onChange: () => scheduleConfigSave(),
   });
@@ -659,7 +793,7 @@ async function boot() {
     mode: 'single',
     placeholder: '0–127 or search…',
     ariaLabel: 'Injector source node ID',
-    initialValue: '127',
+    initialValue: '126',
     getOptions: () => getNodeOptions({ includeLocal: true, includeAnonymous: true }),
     onChange: () => {
       updateInjectorPreview();
@@ -683,7 +817,7 @@ async function boot() {
     selectOnly: true,
     ariaLabel: 'Injector frame format',
     initialValue: 'classic',
-    getOptions: () => INJ_FORMAT_OPTIONS,
+    getOptions: () => getInjectorFormatOptions(),
     onChange: () => {
       updateInjectorPreview();
       scheduleConfigSave();
@@ -851,17 +985,33 @@ async function boot() {
 
   function ingestFrame(frame, { fromTx = false, fromReplay = false } = {}) {
     const nowMs = Date.now();
+    const isLocalOfflineReplay = fromReplay && !fromTx;
+
+    // H3: Anchor bridge monotonic clock on first live RX frame so WASM
+    // reassembly ticks and captures stay in one consistent time base.
+    if (!fromTx && !fromReplay && frame.timestampUs) {
+      anchorBridgeClock(frame.timestampUs);
+    }
+    const codecTsUs = (fromReplay && !fromTx)
+      ? (frame.timestampUs || BigInt(nowMs) * 1000n)
+      : (frame.timestampUs || getBridgeClockUs());
+    const displayTsUs = isLocalOfflineReplay
+      ? (frame.timestampUs || BigInt(nowMs) * 1000n)
+      : toHostDisplayUs(codecTsUs);
+
     if (fromTx) state.txCount++;
     else state.rxCount++;
     state.fpsWindow.push(nowMs);
-    busUtil.recordFrame(nowMs, getActiveCanBitrate());
+    if (!isLocalOfflineReplay) {
+      busUtil.recordFrame(nowMs, getActiveCanBitrate());
+    }
 
     const idInfo = decodeCanId(frame.canId);
     const typeDef = wasm.lookupByTransfer(idInfo.transferKind, idInfo.dtid);
     const tail = frame.data.length ? decodeTailByte(frame.data[frame.data.length - 1]) : null;
     const frameItem = {
       seq: state.rxCount + state.txCount,
-      timestampUs: frame.timestampUs,
+      timestampUs: displayTsUs,
       dir: frame.dir,
       iface: frame.iface || 0,
       canId: frame.canId,
@@ -881,10 +1031,11 @@ async function boot() {
       state.dirtyCapture = true;
     }
 
-    const { transfers } = wasm.rxFrame(frame);
+    const { transfers } = wasm.rxFrame({ ...frame, timestampUs: codecTsUs });
     const chosen = transfers.length ? transfers[transfers.length - 1] : null;
 
     if (chosen) {
+      chosen.timestampUs = displayTsUs;
       const dec = wasm.decodeTransfer(chosen);
       frameItem.transfer = chosen;
       frameItem.decoded = dec;
@@ -905,7 +1056,7 @@ async function boot() {
       }
 
       if (dec.ok) {
-        proto.onDecodedTransfer(chosen, dec, Date.now());
+        proto.onDecodedTransfer(chosen, dec, nowMs, { localReplay: isLocalOfflineReplay });
         if (fromTx) {
           transport.notifyDemoTransfer(chosen, dec);
         }
@@ -930,6 +1081,35 @@ async function boot() {
     const prevMode = state.connMode;
     state.connMode = mode;
     const isLive = mode === 'connected' || mode === 'serial' || mode === 'demo';
+    const wasLive = prevMode === 'connected' || prevMode === 'serial' || prevMode === 'demo';
+
+    // C3 & APP-13: always stop periodic injector jobs and reset session state
+    // whenever disconnecting or changing transport mode.
+    if (prevMode !== mode) {
+      stopAllInjectorJobs();
+      if (!isLive || (wasLive && prevMode !== mode)) {
+        proto.reset();
+        wasm.resetTransport();
+        resetBridgeClock();
+        state.selectedNodeId = null;
+        state.renderedParamsNodeId = null;
+        state.bridgeStatus = null;
+        state.bridgeDirtyFields.clear();
+        state.pendingBridgeApply = false;
+        state.dirtyNodes = true;
+        state.dirtyParams = true;
+        state.dirtyBridge = true;
+        state.dirtyLogs = true;
+      }
+      if (injFormatCombo) {
+        if (!bridgeSupportsCanFd() && injFormatCombo.getValue() === 'fd') {
+          injFormatCombo.setValue('classic', { silent: true });
+        }
+        injFormatCombo.refresh();
+        updateInjectorPreview();
+      }
+    }
+
     if (isLive && prevMode !== mode) {
       busUtil.reset({ active: true });
       renderBusUtilization();
@@ -987,6 +1167,23 @@ async function boot() {
 
   function syncBridgeStatusUI(st) {
     if (!st) return;
+    // Prevent GUI local node ID from colliding with the connected bridge's own
+    // DroneCAN node ID (which otherwise skips GetNodeInfo and leaves the bridge
+    // stuck at "(discovering…)" in Online Nodes).
+    const bridgeNid = Number(st.node_id);
+    if (Number.isInteger(bridgeNid) && bridgeNid >= 1 && bridgeNid <= 127 &&
+        state.localNodeId > 0 && state.localNodeId === bridgeNid) {
+      const nextGuiId = bridgeNid === 126 ? 125 : 126;
+      state.localNodeId = nextGuiId;
+      if ($('gui-node-id')) $('gui-node-id').value = String(nextGuiId);
+      wasm.setNodeId(nextGuiId);
+      scheduleConfigSave();
+      toast(`GUI node ID adjusted to #${nextGuiId} to avoid colliding with bridge #${bridgeNid}`, 'info');
+      const existingBridge = proto.nodes.get(bridgeNid);
+      if (existingBridge && !existingBridge.name) {
+        proto.requestNodeInfo(bridgeNid);
+      }
+    }
     if (st.udp_mcast) $('meta-udp').textContent = st.udp_mcast;
     $('meta-mode').textContent = `${st.node_mode || 'allocator'} (#${st.node_id ?? '?'})`;
     if (st.hardware) $('bridge-hw-pill').textContent = st.hardware;
@@ -1000,18 +1197,43 @@ async function boot() {
         $('bridge-active-baud').textContent = `${act} bit/s`;
       }
     }
-    if (!preserveSavedBridgeForm) {
-      if (st.node_mode) cfgNodeModeCombo.setValue(st.node_mode, { silent: true });
-      if (st.static_node_id !== undefined) $('cfg-static-id').value = st.static_node_id;
-      if (st.preferred_node_id !== undefined) $('cfg-pref-id').value = st.preferred_node_id;
-      if (st.allocator_min_id !== undefined) $('cfg-alloc-min').value = st.allocator_min_id;
-      if (st.allocator_max_id !== undefined) $('cfg-alloc-max').value = st.allocator_max_id;
-      if (st.can_bitrate !== undefined) {
-        cfgBitrateCombo.setValue(String(st.can_bitrate), { silent: true });
-        syncBitrateOptionsForRole();
+    // H7: Always populate the Bridge form from the connected device's live
+    // status (skipping only fields actively being edited by the user).
+    const setIfClean = (key, el, val) => {
+      if (!el || state.bridgeDirtyFields.has(key) || document.activeElement === el) return;
+      el.value = String(val);
+    };
+    if (st.node_mode && !state.bridgeDirtyFields.has('node_mode')) {
+      cfgNodeModeCombo.setValue(st.node_mode, { silent: true });
+    }
+    if (st.static_node_id !== undefined) setIfClean('static_node_id', $('cfg-static-id'), st.static_node_id);
+    if (st.preferred_node_id !== undefined) setIfClean('preferred_node_id', $('cfg-pref-id'), st.preferred_node_id);
+    if (st.allocator_min_id !== undefined) setIfClean('allocator_min_id', $('cfg-alloc-min'), st.allocator_min_id);
+    if (st.allocator_max_id !== undefined) setIfClean('allocator_max_id', $('cfg-alloc-max'), st.allocator_max_id);
+    if (st.can_bitrate !== undefined && !state.bridgeDirtyFields.has('can_bitrate')) {
+      cfgBitrateCombo.setValue(String(st.can_bitrate), { silent: true });
+      syncBitrateOptionsForRole();
+    }
+    if (typeof st.wifi_ssid === 'string') setIfClean('wifi_ssid', $('cfg-wifi-ssid'), st.wifi_ssid);
+    const pwEl = $('cfg-wifi-pass');
+    if (pwEl && !state.bridgeDirtyFields.has('wifi_password') && document.activeElement !== pwEl) {
+      if (st.wifi_password_visible && typeof st.wifi_password === 'string') {
+        pwEl.value = st.wifi_password;
+        pwEl.placeholder = 'Revealed over USB Serial (8–63 B)';
+      } else {
+        pwEl.value = '';
+        pwEl.placeholder = st.wifi_password_set === false
+          ? 'Open AP (type 8–63 B to enable WPA2)'
+          : 'Password set (hidden over Wi-Fi; connect via USB to view)';
       }
-      if (typeof st.wifi_ssid === 'string' && $('cfg-wifi-ssid')) $('cfg-wifi-ssid').value = st.wifi_ssid;
-      if (typeof st.wifi_password === 'string' && $('cfg-wifi-pass')) $('cfg-wifi-pass').value = st.wifi_password;
+    }
+    // C5: update injector frame format options based on connected bridge `can_fd`.
+    if (injFormatCombo) {
+      if (!bridgeSupportsCanFd() && injFormatCombo.getValue() === 'fd') {
+        injFormatCombo.setValue('classic', { silent: true });
+      }
+      injFormatCombo.refresh();
+      updateInjectorPreview();
     }
     if (Array.isArray(st.allocations)) {
       for (const a of st.allocations) {
@@ -1069,6 +1291,7 @@ async function boot() {
   }
 
   function renderMonitor() {
+    if (state.monPointerDown) return;
     const flt = getMonitorFilters();
     const thead = $('mon-thead');
     const tbody = $('mon-tbody');
@@ -1210,7 +1433,47 @@ async function boot() {
 
   /* ---- Tab 2: Nodes & Hidden-Until-Selected Inspector ---- */
 
-  function renderNodes() {
+  function renderNodeParams(node) {
+    for (const c of state.paramCombos.values()) c.destroy();
+    state.paramCombos.clear();
+    state.renderedParamsNodeId = node ? node.nodeId : null;
+    if (!node) {
+      $('params-tbody').innerHTML = '';
+      return;
+    }
+    const truncRow = node.paramsTruncated
+      ? '<tr><td colspan="8" class="muted" style="text-align:center;padding:8px">Parameter fetch stopped at index 511 (node may have additional parameters).</td></tr>'
+      : '';
+    $('params-tbody').innerHTML = (node.params.map((p) => {
+      const inputHtml = p.type === 'boolean'
+        ? `<div style="width:92px" data-param-bool-slot="${esc(p.name)}" data-param-bool-val="${p.value ? 'true' : 'false'}"></div>`
+        : `<input type="${p.type === 'string' ? 'text' : 'text'}" class="mono" style="width:120px" data-param-in="${esc(p.name)}" value="${esc(p.value)}">`;
+      return `<tr>` +
+        `<td class="mono">${p.index}</td>` +
+        `<td class="mono"><strong>${esc(p.name)}</strong></td>` +
+        `<td class="mono muted">${esc(p.type)}</td>` +
+        `<td>${inputHtml}</td>` +
+        `<td class="mono muted">${esc(p.defaultValue ?? '—')}</td>` +
+        `<td class="mono muted">${esc(p.minValue ?? '—')}</td>` +
+        `<td class="mono muted">${esc(p.maxValue ?? '—')}</td>` +
+        `<td><button class="btn btn-sm" data-param-send="${esc(p.name)}" data-param-type="${esc(p.type)}">Send</button></td>` +
+        '</tr>';
+    }).join('') + truncRow) || `<tr><td colspan="8" class="muted" style="text-align:center;padding:12px">${node.paramsLoading ? 'Fetching parameters…' : 'Click Fetch All to query parameters.'}</td></tr>`;
+
+    $('params-tbody').querySelectorAll('[data-param-bool-slot]').forEach((slot) => {
+      const pName = slot.dataset.paramBoolSlot;
+      const pVal = slot.dataset.paramBoolVal === 'true' ? 'true' : 'false';
+      const combo = new SearchCombobox(slot, {
+        selectOnly: true,
+        ariaLabel: `Parameter ${pName}`,
+        initialValue: pVal,
+        getOptions: () => BOOL_PARAM_OPTIONS,
+      });
+      state.paramCombos.set(pName, combo);
+    });
+  }
+
+  function renderNodes({ forceParams = false } = {}) {
     const entries = Array.from(proto.nodes.values()).sort((a, b) => a.nodeId - b.nodeId);
     $('cnt-nodes').textContent = String(entries.filter((n) => n.online).length);
 
@@ -1239,6 +1502,7 @@ async function boot() {
 
     if (!node) {
       inspCard.style.display = 'none';
+      if (state.renderedParamsNodeId !== null) renderNodeParams(null);
     } else {
       inspCard.style.display = 'block';
       $('insp-title').textContent = `Node #${node.nodeId}${node.name ? ' · ' + node.name : ''}`;
@@ -1256,36 +1520,11 @@ async function boot() {
         `<li><span class="k">Hardware Unique ID</span><span class="v">${esc(node.uniqueIdHex || '—')}</span></li>` +
         `</ul>`;
 
-      for (const c of state.paramCombos.values()) c.destroy();
-      state.paramCombos.clear();
-
-      $('params-tbody').innerHTML = node.params.map((p) => {
-        const inputHtml = p.type === 'boolean'
-          ? `<div style="width:92px" data-param-bool-slot="${esc(p.name)}" data-param-bool-val="${p.value ? 'true' : 'false'}"></div>`
-          : `<input type="${p.type === 'string' ? 'text' : 'number'}" step="any" class="mono" style="width:110px" data-param-in="${esc(p.name)}" value="${esc(p.value)}">`;
-        return `<tr>` +
-          `<td class="mono">${p.index}</td>` +
-          `<td class="mono"><strong>${esc(p.name)}</strong></td>` +
-          `<td class="mono muted">${esc(p.type)}</td>` +
-          `<td>${inputHtml}</td>` +
-          `<td class="mono muted">${esc(p.defaultValue ?? '—')}</td>` +
-          `<td class="mono muted">${esc(p.minValue ?? '—')}</td>` +
-          `<td class="mono muted">${esc(p.maxValue ?? '—')}</td>` +
-          `<td><button class="btn btn-sm" data-param-send="${esc(p.name)}" data-param-type="${esc(p.type)}">Send</button></td>` +
-          '</tr>';
-      }).join('') || `<tr><td colspan="8" class="muted" style="text-align:center;padding:12px">${node.paramsLoading ? 'Fetching parameters…' : 'Click Fetch All to query parameters.'}</td></tr>`;
-
-      $('params-tbody').querySelectorAll('[data-param-bool-slot]').forEach((slot) => {
-        const pName = slot.dataset.paramBoolSlot;
-        const pVal = slot.dataset.paramBoolVal === 'true' ? 'true' : 'false';
-        const combo = new SearchCombobox(slot, {
-          selectOnly: true,
-          ariaLabel: `Parameter ${pName}`,
-          initialValue: pVal,
-          getOptions: () => BOOL_PARAM_OPTIONS,
-        });
-        state.paramCombos.set(pName, combo);
-      });
+      // APP-12: Only rebuild parameter rows when the selected node changes or
+      // parameters actually reload — never clobber in-progress edits on 1 Hz NodeStatus!
+      if (forceParams || state.renderedParamsNodeId !== node.nodeId) {
+        renderNodeParams(node);
+      }
     }
 
     for (const c of nodeCombos) c.refresh();
@@ -1650,17 +1889,59 @@ async function boot() {
     updateInjectorPreview();
   }
 
+  function parseStrictIntInRange(raw, min, max, label) {
+    const s = String(raw ?? '').trim().replace(/^#/, '');
+    if (!/^-?\d+$/.test(s)) {
+      return { ok: false, error: `${label} must be an integer in ${min}..${max}` };
+    }
+    const n = Number(s);
+    if (!Number.isInteger(n) || n < min || n > max) {
+      return { ok: false, error: `${label} (${n}) out of range ${min}..${max}` };
+    }
+    return { ok: true, value: n };
+  }
+
   function buildInjectorPacketPlan() {
     const typeDef = wasm.resolveType(state.injTypeName);
+    if (!typeDef) {
+      return { enc: { ok: false, error: 'Unknown DSDL data type' } };
+    }
+    if (typeDef.dtid === null || typeDef.dtid === undefined) {
+      return { enc: { ok: false, error: `${typeDef.name} has no default data type ID` } };
+    }
     const canfd = injFormatCombo.getValue() === 'fd';
-    const srcNodeId = (parseInt(injSrcCombo.getValue(), 10) || 0) & 0x7F;
-    const dstNodeId = (parseInt(injDstCombo.getValue(), 10) || 0) & 0x7F;
-    const priority = Number($('inj-priority').value) & 0x1F;
-    const tidIn = Number($('inj-tid').value);
+    if (canfd && !bridgeSupportsCanFd()) {
+      return { enc: { ok: false, error: 'Connected bridge only supports Classic CAN (switch format to Classic CAN)' } };
+    }
     const transferKind = state.injPart === 'message' ? TRANSFER_MESSAGE
       : (state.injPart === 'request' ? TRANSFER_REQUEST : TRANSFER_RESPONSE);
+
+    // APP-11: strict range checks (no silent & 0x7F / & 0x1F wrap).
+    const srcParsed = parseStrictIntInRange(injSrcCombo.getValue(), 0, 127, 'Source Node ID');
+    if (!srcParsed.ok) return { enc: { ok: false, error: srcParsed.error } };
+    const dstParsed = transferKind === TRANSFER_MESSAGE
+      ? { ok: true, value: 0 }
+      : parseStrictIntInRange(injDstCombo.getValue(), 1, 127, 'Destination Node ID');
+    if (!dstParsed.ok) return { enc: { ok: false, error: dstParsed.error } };
+    if (transferKind !== TRANSFER_MESSAGE && srcParsed.value === 0) {
+      return { enc: { ok: false, error: 'Service transfers require a non-zero Source Node ID (1..127)' } };
+    }
+    const priParsed = parseStrictIntInRange($('inj-priority').value, 0, 31, 'Priority');
+    if (!priParsed.ok) return { enc: { ok: false, error: priParsed.error } };
+    const tidParsed = parseStrictIntInRange($('inj-tid').value, -1, 31, 'Transfer ID');
+    if (!tidParsed.ok) return { enc: { ok: false, error: tidParsed.error } };
+
     const enc = wasm.encodePayload(typeDef, state.injPart, state.injValue, !canfd);
-    return { typeDef, canfd, srcNodeId, dstNodeId, priority, tidIn, transferKind, enc };
+    return {
+      typeDef,
+      canfd,
+      srcNodeId: srcParsed.value,
+      dstNodeId: dstParsed.value,
+      priority: priParsed.value,
+      tidIn: tidParsed.value,
+      transferKind,
+      enc,
+    };
   }
 
   function updateInjectorPreview() {
@@ -1702,6 +1983,10 @@ async function boot() {
   }
 
   function transmitInjectorOnce(overridePlan = null) {
+    if (!transport || transport.mode === 'disconnected' || transport.mode === 'connecting') {
+      toast('Connect to a bridge or Demo Bus before transmitting', 'err');
+      return false;
+    }
     const plan = overridePlan || buildInjectorPacketPlan();
     if (!plan.enc.ok) {
       toast(`Cannot transmit: ${plan.enc.error}`, 'err');
@@ -1709,7 +1994,7 @@ async function boot() {
     }
     const tid = plan.tidIn >= 0 ? plan.tidIn : proto.nextTid(`inj:${plan.transferKind}:${plan.typeDef.dtid}:${plan.srcNodeId}:${plan.dstNodeId}`);
     try {
-      sendTransfer({
+      const sent = sendTransfer({
         type: plan.typeDef,
         transferKind: plan.transferKind,
         srcNodeId: plan.srcNodeId,
@@ -1719,7 +2004,7 @@ async function boot() {
         canfd: plan.canfd,
         payload: plan.enc.payload,
       });
-      return true;
+      return sent.length > 0;
     } catch (err) {
       toast(`TX failed: ${err.message}`, 'err');
       return false;
@@ -1730,7 +2015,7 @@ async function boot() {
     const jobs = Array.from(state.injJobs.values());
     $('cnt-jobs').textContent = String(jobs.length);
     $('inj-jobs-tbody').innerHTML = jobs.map((j) =>
-      `<tr><td class="mono">${esc(j.label)}</td><td class="mono">${j.rateHz} Hz</td><td class="mono">${j.src}→${j.dst}</td><td class="mono">${j.sent}</td><td><button class="btn btn-sm btn-danger" data-stop-job="${j.id}">Stop</button></td></tr>`
+      `<tr><td class="mono">${esc(j.label)}</td><td class="mono">${j.rateHz} Hz</td><td class="mono">${j.src}→${j.dst}</td><td class="mono" data-job-sent="${j.id}">${j.sent}</td><td><button class="btn btn-sm btn-danger" data-stop-job="${j.id}">Stop</button></td></tr>`
     ).join('') || '<tr><td colspan="5" class="muted" style="text-align:center;padding:12px">No active periodic jobs.</td></tr>';
   }
 
@@ -1982,17 +2267,20 @@ async function boot() {
       $('gui-node-id').value = String(state.localNodeId);
       wasm.setNodeId(state.localNodeId);
 
-      // Bridge
-      cfgNodeModeCombo.setValue(cfg.bridge.node_mode, { silent: true });
-      $('cfg-static-id').value = String(cfg.bridge.static_node_id);
-      $('cfg-pref-id').value = String(cfg.bridge.preferred_node_id);
-      $('cfg-alloc-min').value = String(cfg.bridge.allocator_min_id);
-      $('cfg-alloc-max').value = String(cfg.bridge.allocator_max_id);
-      cfgBitrateCombo.setValue(String(cfg.bridge.can_bitrate), { silent: true });
-      syncBitrateOptionsForRole();
-      if ($('cfg-wifi-ssid')) $('cfg-wifi-ssid').value = cfg.bridge.wifi_ssid || '';
-      if ($('cfg-wifi-pass')) $('cfg-wifi-pass').value = cfg.bridge.wifi_password || '';
-      $('meta-mode').textContent = `${cfg.bridge.node_mode} (#${cfg.bridge.static_node_id})`;
+      // Bridge form: only apply from config file when NOT connected to a live
+      // bridge (live bridges always populate the Bridge tab from real status).
+      if (transport.mode === 'disconnected' || transport.mode === 'offline') {
+        cfgNodeModeCombo.setValue(cfg.bridge.node_mode, { silent: true });
+        $('cfg-static-id').value = String(cfg.bridge.static_node_id);
+        $('cfg-pref-id').value = String(cfg.bridge.preferred_node_id);
+        $('cfg-alloc-min').value = String(cfg.bridge.allocator_min_id);
+        $('cfg-alloc-max').value = String(cfg.bridge.allocator_max_id);
+        cfgBitrateCombo.setValue(String(cfg.bridge.can_bitrate), { silent: true });
+        syncBitrateOptionsForRole();
+        if ($('cfg-wifi-ssid')) $('cfg-wifi-ssid').value = cfg.bridge.wifi_ssid || '';
+        if ($('cfg-wifi-pass')) $('cfg-wifi-pass').value = cfg.bridge.wifi_password || '';
+        $('meta-mode').textContent = `${cfg.bridge.node_mode} (#${cfg.bridge.static_node_id})`;
+      }
 
       // Monitor
       const mon = cfg.ui.monitor;
@@ -2016,19 +2304,24 @@ async function boot() {
       $('log-text-filter').value = cfg.ui.logs.text;
 
       // Firmware
-      fwTargetCombo.setValue(cfg.ui.firmware.targetNode || '42', { silent: true });
+      fwTargetCombo.setValue(cfg.ui.firmware.targetNode || '', { silent: true });
 
-      // Injector
+      // Injector (APP-10: guard restored injector value so corrupt localStorage
+      // can never brick page startup)
       const inj = cfg.ui.injector;
       $('inj-priority').value = String(inj.priority);
       injSrcCombo.setValue(inj.srcNode, { silent: true });
       injDstCombo.setValue(inj.dstNode, { silent: true });
-      injFormatCombo.setValue(inj.format, { silent: true });
+      injFormatCombo.setValue(bridgeSupportsCanFd() ? inj.format : 'classic', { silent: true });
       $('inj-tid').value = String(inj.tid);
       $('inj-rate-hz').value = String(inj.rateHz);
-      if (wasm.resolveType(inj.typeName)) {
-        selectInjectorType(inj.typeName, inj.part, inj.value !== null ? structuredClone(inj.value) : null);
-      } else {
+      try {
+        if (wasm.resolveType(inj.typeName)) {
+          selectInjectorType(inj.typeName, inj.part, inj.value !== null ? structuredClone(inj.value) : null);
+        } else {
+          selectInjectorType('uavcan.protocol.NodeStatus', 'message');
+        }
+      } catch {
         selectInjectorType('uavcan.protocol.NodeStatus', 'message');
       }
       setInjectorMode(inj.mode);
@@ -2076,7 +2369,24 @@ async function boot() {
     renderCapturePanel();
 
     if (pushBridge && transport.mode !== 'disconnected') {
-      transport.sendControl({ type: 'set_config', ...cfg.bridge });
+      // H6: Push ONLY explicitly present bridge keys (never synthesized defaults
+      // or empty wifi_password that would disable WPA2), after explicit confirm.
+      const meta = rawCfg?._importMeta || cfg._importMeta;
+      if (meta?.hasBridge && Array.isArray(meta.bridgePresentKeys) && meta.bridgePresentKeys.length > 0) {
+        const patch = { type: 'set_config' };
+        const summaryLines = [];
+        for (const k of meta.bridgePresentKeys) {
+          if (k === 'wifi_password' && !cfg.bridge.wifi_password) continue;
+          patch[k] = cfg.bridge[k];
+          summaryLines.push(`  ${k}: ${k === 'wifi_password' ? '********' : JSON.stringify(cfg.bridge[k])}`);
+        }
+        if (summaryLines.length > 0 && (typeof window === 'undefined' || typeof window.confirm !== 'function' ||
+            window.confirm(`Apply imported bridge hardware settings to the connected device?\n\n${summaryLines.join('\n')}`))) {
+          state.pendingBridgeApply = true;
+          state.bridgeDirtyFields.clear();
+          transport.sendControl(patch);
+        }
+      }
     }
   }
 
@@ -2091,10 +2401,9 @@ async function boot() {
     try {
       const text = await file.text();
       const parsed = parseConfigJson(text);
-      preserveSavedBridgeForm = true;
       applyConfig(parsed, { pushBridge: true });
       persistConfigNow();
-      toast(`Loaded configuration from ${file.name}`, 'ok');
+      toast(`Loaded UI configuration from ${file.name}`, 'ok');
     } catch (err) {
       toast(`Invalid config file: ${err.message}`, 'err');
     }
@@ -2303,7 +2612,7 @@ async function boot() {
     }
   });
 
-  $('mon-tbody').addEventListener('click', (ev) => {
+  const selectMonitorRowFromEvent = (ev) => {
     const tr = ev.target.closest('tr');
     if (!tr) return;
     if (tr.dataset.seq) {
@@ -2325,6 +2634,35 @@ async function boot() {
         renderDissector();
       }
     }
+  };
+
+  // Pause live table DOM replacement while pointer is held down inside the
+  // monitor table and select immediately on pointerdown so clicks never get
+  // swallowed by 150 ms table redraws under live traffic.
+  $('mon-table-wrap').addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0) return;
+    state.monPointerDown = true;
+  });
+  window.addEventListener('pointerup', () => {
+    if (!state.monPointerDown) return;
+    state.monPointerDown = false;
+    if (state.dirtyMonitor && state.activeTab === 'monitor') {
+      state.dirtyMonitor = false;
+      renderMonitor();
+    }
+  });
+  window.addEventListener('pointercancel', () => {
+    state.monPointerDown = false;
+  });
+  $('mon-tbody').addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0) return;
+    const prevDown = state.monPointerDown;
+    state.monPointerDown = false;
+    selectMonitorRowFromEvent(ev);
+    state.monPointerDown = prevDown;
+  });
+  $('mon-tbody').addEventListener('click', (ev) => {
+    selectMonitorRowFromEvent(ev);
   });
 
   $('disp-decoded').addEventListener('click', () => { setDissectorTab('decoded'); scheduleConfigSave(); });
@@ -2349,7 +2687,7 @@ async function boot() {
     if (!tr) return;
     const nid = Number(tr.dataset.nid);
     state.selectedNodeId = state.selectedNodeId === nid ? null : nid;
-    renderNodes();
+    renderNodes({ forceParams: true });
   });
 
   $('btn-insp-refresh').addEventListener('click', async () => {
@@ -2396,14 +2734,29 @@ async function boot() {
       if (!inp) return;
       val = inp.value;
     }
-    const res = await proto.setParam(state.selectedNodeId, name, type, val);
-    toast(res ? `Set ${name} = ${res.value}` : `Failed to set ${name}`, res ? 'ok' : 'err');
+    try {
+      const res = await proto.setParam(state.selectedNodeId, name, type, val);
+      toast(res ? `Set ${name} = ${res.value}` : `Failed to set ${name}`, res ? 'ok' : 'err');
+    } catch (err) {
+      toast(err.message, 'err');
+    }
   });
 
   // Bridge controls
-  ['cfg-static-id', 'cfg-pref-id', 'cfg-alloc-min', 'cfg-alloc-max', 'cfg-wifi-ssid', 'cfg-wifi-pass'].forEach((id) => {
+  const BRIDGE_FIELD_ID_MAP = [
+    ['cfg-static-id', 'static_node_id'],
+    ['cfg-pref-id', 'preferred_node_id'],
+    ['cfg-alloc-min', 'allocator_min_id'],
+    ['cfg-alloc-max', 'allocator_max_id'],
+    ['cfg-wifi-ssid', 'wifi_ssid'],
+    ['cfg-wifi-pass', 'wifi_password'],
+  ];
+  BRIDGE_FIELD_ID_MAP.forEach(([id, fieldKey]) => {
     const el = $(id);
-    if (el) el.addEventListener('change', () => { preserveSavedBridgeForm = true; scheduleConfigSave(); });
+    if (el) {
+      el.addEventListener('input', () => { state.bridgeDirtyFields.add(fieldKey); });
+      el.addEventListener('change', () => { state.bridgeDirtyFields.add(fieldKey); scheduleConfigSave(); });
+    }
   });
   const passToggle = $('btn-wifi-pass-toggle');
   if (passToggle) {
@@ -2415,33 +2768,82 @@ async function boot() {
     });
   }
   $('btn-apply-cfg').addEventListener('click', () => {
-    const mode = cfgNodeModeCombo.getValue() || 'allocator';
+    const mode = cfgNodeModeCombo.getValue() || 'static';
     let bitrate = Number(cfgBitrateCombo.getValue());
     if (!Number.isFinite(bitrate) || (mode === 'allocator' && bitrate === 0)) {
       bitrate = 1000000;
       cfgBitrateCombo.setValue('1000000', { silent: true });
     }
-    const wifiSsid = $('cfg-wifi-ssid') ? $('cfg-wifi-ssid').value.trim() : '';
-    const wifiPass = $('cfg-wifi-pass') ? $('cfg-wifi-pass').value : '';
-    if (wifiPass.length > 0 && (wifiPass.length < 8 || wifiPass.length > 63)) {
-      toast('Wi-Fi AP password must be 8–63 characters (or blank for open AP)', 'err');
+    const staticParsed = parseStrictIntInRange($('cfg-static-id').value, 1, 127, 'Static / Allocator Node ID');
+    if (!staticParsed.ok) { toast(staticParsed.error, 'err'); return; }
+    const prefParsed = parseStrictIntInRange($('cfg-pref-id').value, 0, 125, 'Dynamic Preferred ID');
+    if (!prefParsed.ok) { toast(prefParsed.error, 'err'); return; }
+    const minParsed = parseStrictIntInRange($('cfg-alloc-min').value, 1, 125, 'Allocator Pool Min');
+    if (!minParsed.ok) { toast(minParsed.error, 'err'); return; }
+    const maxParsed = parseStrictIntInRange($('cfg-alloc-max').value, 1, 125, 'Allocator Pool Max');
+    if (!maxParsed.ok) { toast(maxParsed.error, 'err'); return; }
+    if (minParsed.value > maxParsed.value) {
+      toast('Allocator Pool Min cannot exceed Max', 'err');
       return;
     }
-    const cfg = {
-      type: 'set_config',
+
+    const wifiSsid = $('cfg-wifi-ssid') ? $('cfg-wifi-ssid').value.trim() : '';
+    if (utf8ByteLen(wifiSsid) > 32) {
+      toast('Wi-Fi AP SSID must be at most 32 UTF-8 bytes', 'err');
+      return;
+    }
+    const wifiPass = $('cfg-wifi-pass') ? $('cfg-wifi-pass').value : '';
+    const pwBytes = utf8ByteLen(wifiPass);
+    const pwEdited = state.bridgeDirtyFields.has('wifi_password');
+    if (pwEdited && pwBytes > 0 && (pwBytes < 8 || pwBytes > 63)) {
+      toast('Wi-Fi AP password must be 8–63 UTF-8 bytes', 'err');
+      return;
+    }
+
+    // H7 / APP-14: Send only modified fields when connected so we never
+    // overwrite unrelated settings or clear a hidden WPA2 password.
+    const cfg = { type: 'set_config' };
+    const allFields = {
       node_mode: mode,
-      static_node_id: Number($('cfg-static-id').value) || 127,
-      preferred_node_id: Number($('cfg-pref-id').value) || 0,
-      allocator_min_id: Number($('cfg-alloc-min').value) || 1,
-      allocator_max_id: Number($('cfg-alloc-max').value) || 125,
+      static_node_id: staticParsed.value,
+      preferred_node_id: prefParsed.value,
+      allocator_min_id: minParsed.value,
+      allocator_max_id: maxParsed.value,
       can_bitrate: bitrate,
       wifi_ssid: wifiSsid,
-      wifi_password: wifiPass,
     };
-    preserveSavedBridgeForm = true;
+    const keysToSend = state.bridgeDirtyFields.size > 0
+      ? Array.from(state.bridgeDirtyFields)
+      : Object.keys(allFields);
+    for (const k of keysToSend) {
+      if (k === 'wifi_password') {
+        if (pwBytes >= 8) {
+          cfg.wifi_password = wifiPass;
+        } else if (pwBytes === 0 && pwEdited) {
+          if (typeof window !== 'undefined' && typeof window.confirm === 'function' &&
+              !window.confirm('Clear the WPA2 password and switch the Wi-Fi AP to OPEN (unencrypted)?')) {
+            return;
+          }
+          cfg.wifi_password = '';
+          cfg.wifi_open = true;
+        }
+      } else if (Object.prototype.hasOwnProperty.call(allFields, k)) {
+        cfg[k] = allFields[k];
+      }
+    }
+
     persistConfigNow();
+    if (transport.mode === 'disconnected' || transport.mode === 'connecting') {
+      toast('Saved config locally (connect via Wi-Fi or USB Serial to apply to hardware)', 'info');
+      return;
+    }
+    state.pendingBridgeApply = true;
+    state.bridgeDirtyFields.clear();
     const sent = transport.sendControl(cfg);
-    toast(sent ? `Applied bridge config (${cfg.node_mode}, ${bitrate === 0 ? 'auto baud' : bitrate + ' bit/s'})` : 'Saved bridge config to localStorage (connect via Wi-Fi or USB Serial to apply)', sent ? 'ok' : 'info');
+    if (!sent) {
+      state.pendingBridgeApply = false;
+      toast('Failed to transmit config patch to bridge', 'err');
+    }
   });
 
   // Log Messages controls
@@ -2470,9 +2872,57 @@ async function boot() {
     const file = fwInput.files?.[0];
     if (file) stageFirmwareFile(file.name, new Uint8Array(await file.arrayBuffer()));
   });
+  const resolveFirmwareTargetNodeId = (rawVal) => {
+    const s = String(rawVal ?? '').trim();
+    if (!s) return { ok: false, error: 'Select a target Node ID (1–127) before starting a firmware update' };
+    // Exact integer or "#42"
+    const numMatch = s.match(/^#?(\d+)$/);
+    if (numMatch) {
+      const nid = Number(numMatch[1]);
+      if (!Number.isInteger(nid) || nid < 1 || nid > 127) {
+        return { ok: false, error: `Target Node ID ${nid} is out of valid DroneCAN range (1–127)` };
+      }
+      if (nid === state.localNodeId) {
+        return { ok: false, error: `Target Node ID ${nid} matches the GUI local node ID` };
+      }
+      return { ok: true, nodeId: nid };
+    }
+    // Exact match by discovered node name (no fallback to 42!)
+    const matches = Array.from(proto.nodes.values()).filter(
+      (n) => n.name && n.name.toLowerCase() === s.toLowerCase()
+    );
+    if (matches.length === 1) {
+      if (matches[0].nodeId === state.localNodeId) {
+        return { ok: false, error: `Target node "${s}" (#${matches[0].nodeId}) matches the GUI local node ID` };
+      }
+      return { ok: true, nodeId: matches[0].nodeId };
+    }
+    return { ok: false, error: `Unknown or invalid firmware target "${s}" — pick a node ID from 1 to 127` };
+  };
+
   $('btn-fw-start').addEventListener('click', () => {
     if (!state.stagedFw) return;
-    const target = parseInt(fwTargetCombo.getValue(), 10) || 42;
+    if (transport.mode === 'disconnected' || transport.mode === 'connecting') {
+      toast('Connect to a bridge before starting a firmware update', 'err');
+      return;
+    }
+    // C4: strict target validation with zero fallback to node 42 + explicit confirmation.
+    const resolved = resolveFirmwareTargetNodeId(fwTargetCombo.getValue());
+    if (!resolved.ok) {
+      toast(resolved.error, 'err');
+      return;
+    }
+    const target = resolved.nodeId;
+    const nodeEntry = proto.nodes.get(target);
+    const nodeDesc = nodeEntry
+      ? `#${target} (${nodeEntry.name || 'unnamed node'})`
+      : `#${target} (WARNING: not currently seen on bus)`;
+    if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+      const ok = window.confirm(
+        `Flash firmware "${state.stagedFw.name}" (${state.stagedFw.bytes.length} B) to node ${nodeDesc}?`
+      );
+      if (!ok) return;
+    }
     proto.startFirmwareUpdate(target, state.stagedFw.name, state.stagedFw.bytes).catch((e) => toast(e.message, 'err'));
   });
   $('btn-fw-abort').addEventListener('click', () => proto.abortFirmwareUpdate('Aborted by user'));
@@ -2515,15 +2965,24 @@ async function boot() {
     }
   });
   $('btn-inj-add-periodic').addEventListener('click', () => {
+    if (transport.mode === 'disconnected' || transport.mode === 'connecting') {
+      toast('Connect to a bridge or Demo Bus before starting a periodic job', 'err');
+      return;
+    }
+    const plan = buildInjectorPacketPlan();
+    if (!plan.enc.ok) {
+      toast(`Cannot start periodic job: ${plan.enc.error}`, 'err');
+      return;
+    }
     const rateHz = Math.max(0.2, Math.min(50, Number($('inj-rate-hz').value) || 1));
     const snapshot = {
-      typeName: state.injTypeName,
+      typeName: plan.typeDef.name,
       part: state.injPart,
       value: structuredClone(state.injValue),
-      canfd: injFormatCombo.getValue() === 'fd',
-      srcNodeId: (parseInt(injSrcCombo.getValue(), 10) || 0) & 0x7F,
-      dstNodeId: (parseInt(injDstCombo.getValue(), 10) || 0) & 0x7F,
-      priority: Number($('inj-priority').value) & 0x1F,
+      canfd: plan.canfd,
+      srcNodeId: plan.srcNodeId,
+      dstNodeId: plan.dstNodeId,
+      priority: plan.priority,
     };
     const jobId = state.injNextJobId++;
     const job = {
@@ -2536,12 +2995,20 @@ async function boot() {
       timer: null,
     };
     const fire = () => {
+      // C3: Stop automatically if disconnected or bridge no longer supports FD.
+      if (transport.mode === 'disconnected' || transport.mode === 'connecting' ||
+          (snapshot.canfd && !bridgeSupportsCanFd())) {
+        clearInterval(job.timer);
+        state.injJobs.delete(jobId);
+        renderPeriodicJobs();
+        return;
+      }
       const typeDef = wasm.resolveType(snapshot.typeName);
       const enc = wasm.encodePayload(typeDef, snapshot.part, snapshot.value, !snapshot.canfd);
       if (enc.ok) {
         const transferKind = snapshot.part === 'message' ? TRANSFER_MESSAGE
           : (snapshot.part === 'request' ? TRANSFER_REQUEST : TRANSFER_RESPONSE);
-        transmitInjectorOnce({
+        const ok = transmitInjectorOnce({
           typeDef,
           canfd: snapshot.canfd,
           srcNodeId: snapshot.srcNodeId,
@@ -2551,14 +3018,18 @@ async function boot() {
           transferKind,
           enc,
         });
-        job.sent++;
-        if (state.activeTab === 'injector') renderPeriodicJobs();
+        if (ok) {
+          job.sent++;
+          // APP-15: Mutate only the counter cell in place so Stop stays clickable at 50 Hz!
+          const cell = $('inj-jobs-tbody')?.querySelector(`[data-job-sent="${jobId}"]`);
+          if (cell) cell.textContent = String(job.sent);
+        }
       }
     };
     job.timer = setInterval(fire, Math.round(1000 / rateHz));
     state.injJobs.set(jobId, job);
-    fire();
     renderPeriodicJobs();
+    fire();
   });
   $('inj-jobs-tbody').addEventListener('click', (ev) => {
     const btn = ev.target.closest('button[data-stop-job]');
@@ -2572,9 +3043,7 @@ async function boot() {
     }
   });
   $('btn-inj-stop-all').addEventListener('click', () => {
-    for (const j of state.injJobs.values()) clearInterval(j.timer);
-    state.injJobs.clear();
-    renderPeriodicJobs();
+    stopAllInjectorJobs();
   });
 
   // Capture & Replay controls
@@ -2703,7 +3172,8 @@ async function boot() {
 
   setInterval(() => {
     const now = Date.now();
-    wasm.tick(now * 1000);
+    // H3: Tick WASM reassembler in the bridge's exact clock domain.
+    wasm.tick(getBridgeClockUs());
     proto.tick(now);
     busUtil.tick(now, getActiveCanBitrate());
 
@@ -2720,13 +3190,15 @@ async function boot() {
     $('cnt-nodes').textContent = String(Array.from(proto.nodes.values()).filter((n) => n.online).length);
     renderBusUtilization();
 
-    if (state.dirtyMonitor && state.activeTab === 'monitor') {
+    if (state.dirtyMonitor && state.activeTab === 'monitor' && !state.monPointerDown) {
       state.dirtyMonitor = false;
       renderMonitor();
     }
-    if (state.dirtyNodes && state.activeTab === 'nodes') {
+    if ((state.dirtyNodes || state.dirtyParams) && state.activeTab === 'nodes') {
+      const fp = state.dirtyParams;
       state.dirtyNodes = false;
-      renderNodes();
+      state.dirtyParams = false;
+      renderNodes({ forceParams: fp });
     }
     if (state.dirtyBridge && state.activeTab === 'bridge') {
       state.dirtyBridge = false;
@@ -2772,15 +3244,16 @@ async function boot() {
     persistConfigNow();
   });
 
-  // Restore saved UI & bridge configuration from localStorage (or initialize & persist defaults)
+  // Restore saved UI configuration from localStorage (or initialize & persist defaults).
+  // Bridge hardware settings are always fetched live from the connected device (H7).
+  wasm.setNodeId(state.localNodeId);
   if (savedConfig) {
-    preserveSavedBridgeForm = true;
     applyConfig(savedConfig);
     updateConfigStorageStatus({ bytes: JSON.stringify(savedConfig).length, savedAt: savedConfig.savedAt });
   } else {
     plotter.addChart(null, { silent: true });
     renderMonitor();
-    renderNodes();
+    renderNodes({ forceParams: true });
     renderBridge();
     renderLogs();
     renderFirmwarePanel();

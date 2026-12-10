@@ -29,6 +29,10 @@ export function extractNumericField(obj, pathStr) {
     cur = Array.isArray(cur) ? cur[Number(p)] : cur[p];
   }
   if (typeof cur === 'boolean') return cur ? 1 : 0;
+  if (typeof cur === 'bigint') {
+    const n = Number(cur);
+    return Number.isFinite(n) ? n : undefined;
+  }
   return typeof cur === 'number' && Number.isFinite(cur) ? cur : undefined;
 }
 
@@ -74,13 +78,19 @@ export function resolveAxisRange(values, scaleCfg = { mode: 'auto' }, { isTime =
   }
   let lo = dataMin;
   let hi = dataMax;
-  if (hi - lo < minSpan) {
+  const halfSpan = (hi / 2) - (lo / 2);
+  if (halfSpan * 2 < minSpan) {
     lo -= 1;
     hi += 1;
-  } else {
-    const pad = (hi - lo) * 0.08;
-    lo -= pad;
-    hi += pad;
+  } else if (Number.isFinite(halfSpan)) {
+    // APP-19: avoid Infinity overflow on near-MAX_VALUE doubles.
+    const pad = halfSpan * 0.16;
+    const nextLo = lo - pad;
+    const nextHi = hi + pad;
+    if (Number.isFinite(nextLo) && Number.isFinite(nextHi)) {
+      lo = nextLo;
+      hi = nextHi;
+    }
   }
   return { min: lo, max: hi, fixed: false, rolling: false, refMax: 0 };
 }
@@ -93,7 +103,7 @@ export function formatAxisTick(val) {
   return String(Number(val.toPrecision(5)));
 }
 
-function escHtml(s) {
+function plotEscHtml(s) {
   return String(s ?? '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
@@ -101,11 +111,18 @@ function escHtml(s) {
     .replace(/"/g, '&quot;');
 }
 
+const PLOT_SAFE_HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+function safePlotColor(color, fallback = PLOT_COLORS[0]) {
+  return typeof color === 'string' && PLOT_SAFE_HEX_COLOR_RE.test(color.trim()) ? color.trim() : fallback;
+}
+
 function dashSwatchSvg(color, dashIdx) {
+  const safeColor = plotEscHtml(safePlotColor(color));
   const dash = PLOT_DASH_PATTERNS[dashIdx % PLOT_DASH_PATTERNS.length];
   const da = dash.length ? ` stroke-dasharray="${dash.join(',')}"` : '';
   return `<svg width="24" height="8" viewBox="0 0 24 8" aria-hidden="true" style="flex:0 0 auto">` +
-    `<line x1="0" y1="4" x2="24" y2="4" stroke="${color}" stroke-width="2.2"${da}/></svg>`;
+    `<line x1="0" y1="4" x2="24" y2="4" stroke="${safeColor}" stroke-width="2.2"${da}/></svg>`;
 }
 
 const X_MODE_OPTIONS = [
@@ -248,7 +265,7 @@ export class PlotterManager {
     card.dataset.chartId = String(id);
     card.innerHTML =
       `<div class="card-head" style="margin-bottom:0">` +
-      `  <input type="text" class="plot-chart-title" value="${escHtml(chart.title)}" aria-label="Chart title" title="Click to rename chart">` +
+      `  <input type="text" class="plot-chart-title" value="${plotEscHtml(chart.title)}" aria-label="Chart title" title="Click to rename chart">` +
       `  <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">` +
       `    <button class="btn btn-sm" data-chart-act="clear">Clear Data</button>` +
       `    <button class="btn btn-sm btn-danger" data-chart-act="remove">Remove</button>` +
@@ -503,10 +520,23 @@ export class PlotterManager {
       this.removeChart(chart.id);
     });
 
+    chart.legendEl.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0) return;
+      const btn = ev.target.closest('button[data-rm-trace]');
+      if (!btn) return;
+      ev.preventDefault();
+      const tid = Number(btn.dataset.rmTrace);
+      chart.traces = chart.traces.filter((t) => t.id !== tid);
+      this.renderChartLegend(chart);
+      this.drawChart(chart);
+      this.onCountChange(this.getTotalTraceCount());
+      this._emitConfigChange();
+    });
     chart.legendEl.addEventListener('click', (ev) => {
       const btn = ev.target.closest('button[data-rm-trace]');
       if (!btn) return;
       const tid = Number(btn.dataset.rmTrace);
+      if (!chart.traces.some((t) => t.id === tid)) return;
       chart.traces = chart.traces.filter((t) => t.id !== tid);
       this.renderChartLegend(chart);
       this.drawChart(chart);
@@ -591,7 +621,7 @@ export class PlotterManager {
       if (dup) continue;
 
       const id = this.nextTraceId++;
-      const color = colorOverride || PLOT_COLORS[chart.traces.length % PLOT_COLORS.length];
+      const color = safePlotColor(colorOverride, PLOT_COLORS[chart.traces.length % PLOT_COLORS.length]);
       const series = new Map();
       if (parsedNodes) {
         const sorted = Array.from(parsedNodes).sort((a, b) => a - b);
@@ -713,32 +743,63 @@ export class PlotterManager {
     }
   }
 
+  _computeLegendStructureKey(chart) {
+    return chart.traces.map((tr) => {
+      const nids = Array.from(tr.series.keys()).sort((a, b) => a - b).join(',');
+      return `${tr.id}:${tr.color}:${nids}`;
+    }).join('|');
+  }
+
   renderChartLegend(chart) {
+    chart._legendKey = this._computeLegendStructureKey(chart);
+    chart._legendValEls = new Map();
     const items = [];
     for (const tr of chart.traces) {
       const shortType = tr.typeName.split('.').slice(-2).join('.');
       const seriesList = Array.from(tr.series.values()).sort((a, b) => a.nodeId - b.nodeId);
       if (!seriesList.length) {
         items.push(
-          `<span class="pill" style="background:var(--surface);border:1px solid var(--border);color:var(--ink)">` +
+          `<span class="pill plot-legend-chip" style="background:var(--surface);border:1px solid var(--border);color:var(--ink)">` +
           `${dashSwatchSvg(tr.color, 0)} ` +
-          `[${escHtml(tr.nodeLabel)}] ${escHtml(shortType)}.${escHtml(tr.fieldPath)} ` +
-          `<button class="btn btn-sm" style="height:18px;padding:0 5px;border:0;background:transparent" data-rm-trace="${tr.id}">×</button></span>`
+          `<span>[${plotEscHtml(tr.nodeLabel)}] ${plotEscHtml(shortType)}.${plotEscHtml(tr.fieldPath)}</span> ` +
+          `<button type="button" class="btn btn-sm plot-rm-btn" data-rm-trace="${tr.id}" title="Remove trace">×</button></span>`
         );
       } else {
-        const nodeParts = seriesList.map((s) =>
-          `<span style="display:inline-flex;align-items:center;gap:4px">${dashSwatchSvg(tr.color, s.dashIdx)}` +
-          `#${s.nodeId}${s.lastVal !== null ? `=<strong>${formatAxisTick(s.lastVal)}</strong>` : ''}</span>`
-        ).join('<span class="muted"> · </span>');
+        const nodeParts = seriesList.map((s) => {
+          const vText = s.lastVal !== null ? formatAxisTick(s.lastVal) : '—';
+          return `<span class="plot-legend-series">${dashSwatchSvg(tr.color, s.dashIdx)}` +
+            `<span>#${s.nodeId}=</span><strong class="mono plot-legend-val" data-plot-val="${tr.id}:${s.nodeId}">${plotEscHtml(vText)}</strong></span>`;
+        }).join('<span class="muted"> · </span>');
         items.push(
-          `<span class="pill" style="background:var(--surface);border:1px solid var(--border);color:var(--ink);gap:6px">` +
-          `<span>${escHtml(shortType)}.${escHtml(tr.fieldPath)}:</span> ${nodeParts} ` +
-          `<button class="btn btn-sm" style="height:18px;padding:0 5px;border:0;background:transparent" data-rm-trace="${tr.id}">×</button></span>`
+          `<span class="pill plot-legend-chip" style="background:var(--surface);border:1px solid var(--border);color:var(--ink);gap:6px">` +
+          `<span>${plotEscHtml(shortType)}.${plotEscHtml(tr.fieldPath)}:</span> ${nodeParts} ` +
+          `<button type="button" class="btn btn-sm plot-rm-btn" data-rm-trace="${tr.id}" title="Remove trace">×</button></span>`
         );
       }
     }
     chart.legendEl.innerHTML = items.join('') ||
       '<span class="muted" style="font-size:12px">Select nodes, a data type, and one or more field paths, then click <strong>Add Trace</strong>.</span>';
+    chart.legendEl.querySelectorAll('[data-plot-val]').forEach((el) => {
+      chart._legendValEls.set(el.dataset.plotVal, el);
+    });
+  }
+
+  updateChartLegendValues(chart) {
+    // Only rebuild DOM if traces or discovered node IDs changed; otherwise
+    // mutate fixed-width value spans in place so × buttons never jump or lose clicks.
+    if (chart._legendKey !== this._computeLegendStructureKey(chart)) {
+      this.renderChartLegend(chart);
+      return;
+    }
+    if (!chart._legendValEls) return;
+    for (const tr of chart.traces) {
+      for (const s of tr.series.values()) {
+        const el = chart._legendValEls.get(`${tr.id}:${s.nodeId}`);
+        if (el) {
+          el.textContent = s.lastVal !== null ? formatAxisTick(s.lastVal) : '—';
+        }
+      }
+    }
   }
 
   drawAll() {
@@ -908,7 +969,7 @@ export class PlotterManager {
 
     ctx.restore();
     ctx.setLineDash([]);
-    this.renderChartLegend(chart);
+    this.updateChartLegendValues(chart);
   }
 
   exportConfig() {

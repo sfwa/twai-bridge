@@ -60,7 +60,7 @@ export function bytesToHex(bytes, sep = '') {
 }
 
 export function hexToBytes(hex) {
-  const clean = String(hex || '').replace(/[^0-9a-fA-F]/g, '');
+  const clean = String(hex || '').replace(/0[xX]/g, '').replace(/[^0-9a-fA-F]/g, '');
   if (clean.length % 2 !== 0) {
     throw new Error('Hex string must have an even number of digits');
   }
@@ -330,7 +330,10 @@ export class DroneCanWasm {
   }
 
   tick(nowUs) {
-    this.e.twai_tick(BigInt(Math.max(0, Math.floor(nowUs))));
+    const ts = typeof nowUs === 'bigint'
+      ? (nowUs >= 0n ? nowUs : 0n)
+      : BigInt(Math.max(0, Math.floor(Number(nowUs) || 0)));
+    this.e.twai_tick(ts);
   }
 
   getStats() {
@@ -352,6 +355,10 @@ export class DroneCanWasm {
 
   udpPack({ canId, extended = true, canfd = false, data }) {
     const payload = data instanceof Uint8Array ? data : new Uint8Array(data || []);
+    const maxLen = canfd ? 64 : 8;
+    if (payload.length > maxLen || payload.length > this.ioSize) {
+      throw new Error(`CAN ${canfd ? 'FD' : 'classic'} payload length ${payload.length} exceeds ${maxLen} B limit`);
+    }
     this._memU8().set(payload, this.ioPtr);
     const n = this.e.twai_udp_pack(
       canId >>> 0,
@@ -383,6 +390,10 @@ export class DroneCanWasm {
 
   wsPack({ canId, extended = true, canfd = false, dir = 'tx', iface = 0, timestampUs = 0n, data }) {
     const payload = data instanceof Uint8Array ? data : new Uint8Array(data || []);
+    const maxLen = canfd ? 64 : 8;
+    if (payload.length > maxLen || payload.length > this.ioSize) {
+      throw new Error(`CAN ${canfd ? 'FD' : 'classic'} payload length ${payload.length} exceeds ${maxLen} B limit`);
+    }
     const ts = typeof timestampUs === 'bigint' ? timestampUs : BigInt(Math.max(0, Math.floor(timestampUs)));
     this._memU8().set(payload, this.ioPtr);
     const n = this.e.twai_ws_pack(
@@ -434,6 +445,10 @@ export class DroneCanWasm {
 
   rxFrame({ canId, extended = true, canfd = false, iface = 0, data, timestampUs = 0n }) {
     const payload = data instanceof Uint8Array ? data : new Uint8Array(data || []);
+    const maxLen = canfd ? 64 : 8;
+    if (payload.length > maxLen || payload.length > this.ioSize) {
+      return { rc: -6, transfers: [] };
+    }
     this._memU8().set(payload, this.ioPtr);
     const ts = typeof timestampUs === 'bigint' ? timestampUs : BigInt(Math.max(0, Math.floor(timestampUs)));
     const rc = this.e.twai_rx_frame(
@@ -784,6 +799,9 @@ export class DroneCanWasm {
   }) {
     const typeDef = type ? this.resolveType(type) : this.lookupByTransfer(transferKind, dtid);
     const effDtid = dtid ?? typeDef?.dtid;
+    if (!Number.isInteger(effDtid) || effDtid < 0) {
+      throw new Error(`Data type "${typeDef?.name || type || 'unknown'}" has no default data type ID`);
+    }
     const effSeed = crcSeed ?? typeDef?.crcSeed ?? 0xFFFF;
     const bytes = payload instanceof Uint8Array ? payload : new Uint8Array(payload || []);
     if (bytes.length > this.ioSize) throw new Error('Payload exceeds scratch buffer');
@@ -818,16 +836,21 @@ export class DroneCanWasm {
 
   findEnumAnnotation(typeDef, partKey, fieldName, value) {
     const ctable = typeDef.constants?.[partKey];
-    if (!ctable) return null;
+    if (!ctable || !fieldName) return null;
     const prefix = fieldName.toUpperCase() + '_';
     for (const [k, v] of Object.entries(ctable)) {
       if (k.startsWith(prefix) && String(v) === String(value)) {
         return k;
       }
     }
-    for (const [k, v] of Object.entries(ctable)) {
-      if (String(v) === String(value) && (k.startsWith('ERROR_') || k.startsWith('OPCODE_') || k.startsWith('STATUS_') || k.startsWith('MODE_') || k.startsWith('HEALTH_') || k.startsWith('LEVEL_'))) {
-        return k;
+    // Only fall back to generic enum prefixes when the field itself is a
+    // generic single-value wrapper (`value`, `error`, `opcode`, `status`).
+    const fLow = fieldName.toLowerCase();
+    if (fLow === 'value' || fLow === 'error' || fLow === 'opcode' || fLow === 'status') {
+      for (const [k, v] of Object.entries(ctable)) {
+        if (String(v) === String(value) && (k.startsWith('ERROR_') || k.startsWith('OPCODE_') || k.startsWith('STATUS_') || k.startsWith('LEVEL_'))) {
+          return k;
+        }
       }
     }
     return null;
@@ -857,7 +880,7 @@ export class DroneCanWasm {
           const printable = val.every((b) => (b >= 32 && b <= 126) || b === 9 || b === 10 || b === 13);
           const arrText = val.length <= 24 ? `[${val.join(', ')}]` : `[${val.slice(0, 16).join(', ')}, ... (${val.length} B)]`;
           if (printable) {
-            const txt = String.fromCharCode(...val).replace(/\n/g, '\\n');
+            const txt = String.fromCharCode(...val);
             return `${JSON.stringify(txt)}  # ${val.length} bytes`;
           }
           return `${arrText}  # hex: ${bytesToHex(val)}`;

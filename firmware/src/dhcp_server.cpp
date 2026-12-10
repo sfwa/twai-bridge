@@ -16,6 +16,7 @@ constexpr uint8_t kMsgDecline = 4U;
 constexpr uint8_t kMsgAck = 5U;
 constexpr uint8_t kMsgNak = 6U;
 constexpr uint8_t kMsgRelease = 7U;
+constexpr uint8_t kMsgInform = 8U;
 
 constexpr uint8_t kOptSubnetMask = 1U;
 constexpr uint8_t kOptRouter = 3U;
@@ -33,21 +34,23 @@ void DhcpServerCore::init(const uint8_t server_ip[4], const uint8_t netmask[4],
   std::memcpy(server_ip_, server_ip, 4U);
   std::memcpy(netmask_, netmask, 4U);
   pool_start_ = pool_start_octet;
-  pool_end_ = pool_end_octet >= pool_start_octet ? pool_end_octet : pool_start_octet;
+  pool_end_ =
+      pool_end_octet >= pool_start_octet ? pool_end_octet : pool_start_octet;
   for (auto& l : leases_) l = Lease{};
 }
 
 size_t DhcpServerCore::active_lease_count(uint32_t now_sec) const {
   size_t n = 0U;
   for (const auto& l : leases_) {
-    if (l.used && l.expiry_sec > now_sec) n++;
+    if (l.used && !l.declined && l.expiry_sec > now_sec) n++;
   }
   return n;
 }
 
 int DhcpServerCore::find_lease_by_mac(const uint8_t mac[6]) const {
   for (size_t i = 0; i < kMaxLeases; i++) {
-    if (leases_[i].used && std::memcmp(leases_[i].mac, mac, 6U) == 0) {
+    if (leases_[i].used && !leases_[i].declined &&
+        std::memcmp(leases_[i].mac, mac, 6U) == 0) {
       return static_cast<int>(i);
     }
   }
@@ -67,10 +70,26 @@ int DhcpServerCore::find_lease_by_octet(uint8_t octet, uint32_t now_sec) const {
 uint8_t DhcpServerCore::allocate_octet(const uint8_t mac[6],
                                        uint8_t requested_octet,
                                        uint32_t now_sec) {
-  // Reuse existing lease for this MAC if present.
+  // NET-11: Reuse existing lease for this MAC ONLY if it is still active OR
+  // nobody else currently holds or declined that octet.
   const int existing = find_lease_by_mac(mac);
   if (existing >= 0) {
-    return leases_[existing].octet;
+    const uint8_t prev = leases_[existing].octet;
+    const int holder = find_lease_by_octet(prev, now_sec);
+    if (holder < 0 || holder == existing) {
+      return prev;
+    }
+  } else {
+    // Ensure a free or expired lease table slot exists before offering an IP
+    // so DISCOVER never offers an address that REQUEST would have to NAK.
+    bool has_slot = false;
+    for (size_t i = 0; i < kMaxLeases; i++) {
+      if (!leases_[i].used || leases_[i].expiry_sec <= now_sec) {
+        has_slot = true;
+        break;
+      }
+    }
+    if (!has_slot) return 0U;
   }
   // Honor requested IP if it is inside [pool_start_, pool_end_] and free.
   if (requested_octet >= pool_start_ && requested_octet <= pool_end_ &&
@@ -94,27 +113,49 @@ uint8_t DhcpServerCore::allocate_octet(const uint8_t mac[6],
 bool DhcpServerCore::assign_lease(const uint8_t mac[6], uint8_t octet,
                                   uint32_t now_sec) {
   if (octet < pool_start_ || octet > pool_end_) return false;
+  // Never double-assign an octet held by another active client or quarantined.
+  const int holder = find_lease_by_octet(octet, now_sec);
   int slot = find_lease_by_mac(mac);
+  if (holder >= 0 && holder != slot) {
+    return false;
+  }
   if (slot < 0) {
-    uint32_t oldest = UINT32_MAX;
-    int victim = 0;
+    // NET-11: Only use free or expired slots — never evict an active lease!
     for (size_t i = 0; i < kMaxLeases; i++) {
       if (!leases_[i].used || leases_[i].expiry_sec <= now_sec) {
         slot = static_cast<int>(i);
         break;
       }
-      if (leases_[i].expiry_sec < oldest) {
-        oldest = leases_[i].expiry_sec;
-        victim = static_cast<int>(i);
-      }
     }
-    if (slot < 0) slot = victim;
+    if (slot < 0) return false;
   }
   leases_[slot].used = true;
+  leases_[slot].declined = false;
   std::memcpy(leases_[slot].mac, mac, 6U);
   leases_[slot].octet = octet;
   leases_[slot].expiry_sec = now_sec + kDefaultLeaseSec;
   return true;
+}
+
+void DhcpServerCore::record_decline(uint8_t octet, uint32_t now_sec) {
+  if (octet < pool_start_ || octet > pool_end_) return;
+  // Reuse an existing record for this octet or an empty/expired slot.
+  int slot = -1;
+  for (size_t i = 0; i < kMaxLeases; i++) {
+    if (leases_[i].used && leases_[i].octet == octet) {
+      slot = static_cast<int>(i);
+      break;
+    }
+    if (slot < 0 && (!leases_[i].used || leases_[i].expiry_sec <= now_sec)) {
+      slot = static_cast<int>(i);
+    }
+  }
+  if (slot < 0) return;
+  leases_[slot] = Lease{};
+  leases_[slot].used = true;
+  leases_[slot].declined = true;
+  leases_[slot].octet = octet;
+  leases_[slot].expiry_sec = now_sec + kDeclineHoldSec;
 }
 
 size_t DhcpServerCore::process_packet(const uint8_t* req, size_t req_len,
@@ -159,17 +200,39 @@ size_t DhcpServerCore::process_packet(const uint8_t* req, size_t req_len,
     return 0U;  // Intended for another DHCP server.
   }
 
-  if (msg_type == kMsgRelease || msg_type == kMsgDecline) {
+  if (msg_type == kMsgRelease) {
     const int idx = find_lease_by_mac(chaddr);
     if (idx >= 0) leases_[idx] = Lease{};
     return 0U;
   }
 
-  if (msg_type != kMsgDiscover && msg_type != kMsgRequest) return 0U;
+  // NET-13: On DHCPDECLINE, quarantine the declined IP instead of re-offering.
+  if (msg_type == kMsgDecline) {
+    uint8_t dec_octet = 0U;
+    if (has_req_ip && req_ip[0] == server_ip_[0] &&
+        req_ip[1] == server_ip_[1] && req_ip[2] == server_ip_[2]) {
+      dec_octet = req_ip[3];
+    }
+    const int idx = find_lease_by_mac(chaddr);
+    if (idx >= 0) {
+      if (dec_octet == 0U) dec_octet = leases_[idx].octet;
+      leases_[idx] = Lease{};
+    }
+    if (dec_octet != 0U) {
+      record_decline(dec_octet, now_sec);
+    }
+    return 0U;
+  }
 
-  // Check if client supplied ciaddr (renewing).
-  if (!has_req_ip &&
-      (req[12] != 0U || req[13] != 0U || req[14] != 0U || req[15] != 0U)) {
+  if (msg_type != kMsgDiscover && msg_type != kMsgRequest &&
+      msg_type != kMsgInform) {
+    return 0U;
+  }
+
+  // Check if client supplied ciaddr (renewing / informing).
+  const bool has_ciaddr =
+      (req[12] != 0U || req[13] != 0U || req[14] != 0U || req[15] != 0U);
+  if (!has_req_ip && has_ciaddr) {
     std::memcpy(req_ip, req + 12U, 4U);
     has_req_ip = true;
   }
@@ -184,9 +247,14 @@ size_t DhcpServerCore::process_packet(const uint8_t* req, size_t req_len,
 
   uint8_t reply_type = 0U;
   uint8_t offer_octet = 0U;
+  bool is_inform = false;
 
-  if (msg_type == kMsgDiscover) {
-    offer_octet = allocate_octet(chaddr, req_in_subnet ? req_octet : 0U, now_sec);
+  if (msg_type == kMsgInform) {
+    is_inform = true;
+    reply_type = kMsgAck;
+  } else if (msg_type == kMsgDiscover) {
+    offer_octet =
+        allocate_octet(chaddr, req_in_subnet ? req_octet : 0U, now_sec);
     if (offer_octet == 0U) return 0U;
     reply_type = kMsgOffer;
   } else {
@@ -198,8 +266,9 @@ size_t DhcpServerCore::process_packet(const uint8_t* req, size_t req_len,
           allocate_octet(chaddr, req_in_subnet ? req_octet : 0U, now_sec);
       if (offer_octet == 0U || (has_req_ip && offer_octet != req_octet)) {
         reply_type = kMsgNak;
+      } else if (!assign_lease(chaddr, offer_octet, now_sec)) {
+        reply_type = kMsgNak;
       } else {
-        (void)assign_lease(chaddr, offer_octet, now_sec);
         reply_type = kMsgAck;
       }
     }
@@ -212,15 +281,18 @@ size_t DhcpServerCore::process_packet(const uint8_t* req, size_t req_len,
   std::memcpy(out + 4U, req + 4U, 4U);    // xid
   std::memcpy(out + 10U, req + 10U, 2U);  // flags
   if (reply_type == kMsgAck) {
-    std::memcpy(out + 12U, req + 12U, 4U);  // ciaddr (renewing clients)
+    std::memcpy(out + 12U, req + 12U, 4U);  // ciaddr (renewing/inform clients)
   }
-  if (reply_type != kMsgNak) {
+  if (reply_type != kMsgNak && !is_inform) {
     out[16] = server_ip_[0];
     out[17] = server_ip_[1];
     out[18] = server_ip_[2];
     out[19] = offer_octet;
   }
-  std::memcpy(out + 20U, server_ip_, 4U);  // siaddr
+  // RFC 2131 Table 3: siaddr must be 0 in DHCPNAK (NET-17).
+  if (reply_type != kMsgNak) {
+    std::memcpy(out + 20U, server_ip_, 4U);  // siaddr
+  }
   std::memcpy(out + 28U, chaddr, 6U);      // chaddr
   std::memcpy(out + 236U, kMagicCookie, 4U);
 
@@ -236,35 +308,37 @@ size_t DhcpServerCore::process_packet(const uint8_t* req, size_t req_len,
   put_opt(kOptMsgType, &reply_type, 1U);
   put_opt(kOptServerId, server_ip_, 4U);
   if (reply_type != kMsgNak) {
-    const uint8_t lease_be[4] = {
-        static_cast<uint8_t>((kDefaultLeaseSec >> 24) & 0xFFU),
-        static_cast<uint8_t>((kDefaultLeaseSec >> 16) & 0xFFU),
-        static_cast<uint8_t>((kDefaultLeaseSec >> 8) & 0xFFU),
-        static_cast<uint8_t>(kDefaultLeaseSec & 0xFFU),
-    };
-    const uint32_t t1_sec = kDefaultLeaseSec / 2U;
-    const uint8_t t1_be[4] = {
-        static_cast<uint8_t>((t1_sec >> 24) & 0xFFU),
-        static_cast<uint8_t>((t1_sec >> 16) & 0xFFU),
-        static_cast<uint8_t>((t1_sec >> 8) & 0xFFU),
-        static_cast<uint8_t>(t1_sec & 0xFFU),
-    };
-    const uint32_t t2_sec = (kDefaultLeaseSec * 7U) / 8U;
-    const uint8_t t2_be[4] = {
-        static_cast<uint8_t>((t2_sec >> 24) & 0xFFU),
-        static_cast<uint8_t>((t2_sec >> 16) & 0xFFU),
-        static_cast<uint8_t>((t2_sec >> 8) & 0xFFU),
-        static_cast<uint8_t>(t2_sec & 0xFFU),
-    };
     const uint8_t bcast_ip[4] = {
         static_cast<uint8_t>((server_ip_[0] & netmask_[0]) | ~netmask_[0]),
         static_cast<uint8_t>((server_ip_[1] & netmask_[1]) | ~netmask_[1]),
         static_cast<uint8_t>((server_ip_[2] & netmask_[2]) | ~netmask_[2]),
         static_cast<uint8_t>((server_ip_[3] & netmask_[3]) | ~netmask_[3]),
     };
-    put_opt(kOptLeaseTime, lease_be, 4U);
-    put_opt(58U /* Renewal T1 */, t1_be, 4U);
-    put_opt(59U /* Rebinding T2 */, t2_be, 4U);
+    if (!is_inform) {
+      const uint8_t lease_be[4] = {
+          static_cast<uint8_t>((kDefaultLeaseSec >> 24) & 0xFFU),
+          static_cast<uint8_t>((kDefaultLeaseSec >> 16) & 0xFFU),
+          static_cast<uint8_t>((kDefaultLeaseSec >> 8) & 0xFFU),
+          static_cast<uint8_t>(kDefaultLeaseSec & 0xFFU),
+      };
+      const uint32_t t1_sec = kDefaultLeaseSec / 2U;
+      const uint8_t t1_be[4] = {
+          static_cast<uint8_t>((t1_sec >> 24) & 0xFFU),
+          static_cast<uint8_t>((t1_sec >> 16) & 0xFFU),
+          static_cast<uint8_t>((t1_sec >> 8) & 0xFFU),
+          static_cast<uint8_t>(t1_sec & 0xFFU),
+      };
+      const uint32_t t2_sec = (kDefaultLeaseSec * 7U) / 8U;
+      const uint8_t t2_be[4] = {
+          static_cast<uint8_t>((t2_sec >> 24) & 0xFFU),
+          static_cast<uint8_t>((t2_sec >> 16) & 0xFFU),
+          static_cast<uint8_t>((t2_sec >> 8) & 0xFFU),
+          static_cast<uint8_t>(t2_sec & 0xFFU),
+      };
+      put_opt(kOptLeaseTime, lease_be, 4U);
+      put_opt(58U /* Renewal T1 */, t1_be, 4U);
+      put_opt(59U /* Rebinding T2 */, t2_be, 4U);
+    }
     put_opt(kOptSubnetMask, netmask_, 4U);
     put_opt(28U /* Broadcast Address */, bcast_ip, 4U);
     put_opt(kOptRouter, server_ip_, 4U);

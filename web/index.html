@@ -29,7 +29,7 @@
 
       <div class="conn-group">
         <span class="muted" style="font-size:11.5px">GUI Node</span>
-        <input type="number" id="gui-node-id" class="mono" min="0" max="127" value="127" style="width:60px" title="Local GUI DroneCAN node ID (0 = passive anonymous)">
+        <input type="number" id="gui-node-id" class="mono" min="0" max="127" value="126" style="width:60px" title="Local GUI DroneCAN node ID (0 = passive anonymous)">
       </div>
 
       <div class="conn-group">
@@ -44,7 +44,7 @@
   <div class="meta-bar">
     <div class="meta-items">
       <span>UDP Multicast: <strong id="meta-udp">239.65.82.0:57732</strong></span>
-      <span>Bridge Mode: <strong id="meta-mode">allocator (#127)</strong></span>
+      <span>Bridge Mode: <strong id="meta-mode">static (#127)</strong></span>
       <span>RX/TX: <strong id="meta-rxtx">0 / 0</strong></span>
       <span>Transfers: <strong id="meta-xfers">0</strong></span>
       <span>Rate: <strong id="meta-fps">0.0 FPS</strong></span>
@@ -56,7 +56,7 @@
         <span class="meta-util-sep">·</span>
         <span class="meta-util-win">5m <strong id="meta-util-5m">—</strong></span>
       </span>
-      <span>Captured: <strong id="meta-cap">0 / 5000</strong></span>
+      <span>Captured: <strong id="meta-cap">0 / 50000</strong></span>
     </div>
     <canvas id="fps-spark" class="sparkline" width="300" height="52" title="Bus frame rate (frames/sec)"></canvas>
   </div>
@@ -223,7 +223,7 @@
             <div class="field-group">
               <label for="cfg-wifi-pass">Wi-Fi AP Password</label>
               <div class="pass-wrap">
-                <input type="password" id="cfg-wifi-pass" class="mono" maxlength="63" placeholder="twai-a1b2c3 (8–63 chars)" title="WPA2-PSK passphrase (8–63 characters, or leave empty for open AP)">
+                <input type="password" id="cfg-wifi-pass" class="mono" maxlength="63" placeholder="Revealed over USB · type 8–63 B to change" title="WPA2-PSK passphrase (8–63 bytes; generated randomly on first boot and revealed over USB Serial)">
                 <button type="button" class="btn btn-sm" id="btn-wifi-pass-toggle" title="Show/hide Wi-Fi password">Show</button>
               </div>
             </div>
@@ -451,7 +451,7 @@
         <div class="capture-controls">
           <label class="toolbar-field" for="cap-max-frames">
             <span>Buffer Size</span>
-            <input type="number" id="cap-max-frames" class="mono" min="100" max="500000" step="500" value="5000" style="width:96px" title="Maximum frames retained in the capture buffer (100–500,000 frames; persisted asynchronously in IndexedDB)">
+            <input type="number" id="cap-max-frames" class="mono" min="100" max="500000" step="500" value="50000" style="width:96px" title="Maximum frames retained in the capture buffer (100–500,000 frames; persisted asynchronously in IndexedDB)">
             <span>frames</span>
           </label>
           <button class="btn btn-sm" id="btn-cap-toggle">Pause Recording</button>

@@ -759,6 +759,145 @@ int main() {
     assert(ws_bin[0] == 0x82U && ws_bin[1] == 8U);
     assert(std::memcmp(ws_bin.data() + 2U, fake_env, sizeof(fake_env)) == 0);
     std::printf("  PASS  WebSocket GET /ws -> 101 + status + client get_status + binary broadcast\n");
+
+    // 8) C2 Origin enforcement, H2 Content-Length rejection, and NET-16 HEAD
+    auto run_http_once = [&](uint16_t port, const char* req_str) -> std::string {
+      uint32_t s = 0x30000001U + port;
+      auto syn_p = build_eth_ipv4_tcp(ap_mac, sta_mac, offered_ip, board::kApIp,
+                                      port, 80U, s, 0U, 0x02U, 8192U, nullptr,
+                                      0U, 1460U);
+      assert(sta.send_eth(syn_p.data(), syn_p.size()));
+      const size_t sn = wait_tcp(rx, port);
+      assert(sn >= 54U);
+      const uint8_t* t = rx + 34U;
+      uint32_t a = ((static_cast<uint32_t>(t[4]) << 24) |
+                    (static_cast<uint32_t>(t[5]) << 16) |
+                    (static_cast<uint32_t>(t[6]) << 8) | t[7]) + 1U;
+      s++;
+      auto rp = build_eth_ipv4_tcp(ap_mac, sta_mac, offered_ip, board::kApIp,
+                                   port, 80U, s, a, 0x18U, 8192U,
+                                   reinterpret_cast<const uint8_t*>(req_str),
+                                   std::strlen(req_str));
+      s += static_cast<uint32_t>(std::strlen(req_str));
+      assert(sta.send_eth(rp.data(), rp.size()));
+
+      std::string resp;
+      bool done = false;
+      for (int iter = 0; iter < 60 && !done; iter++) {
+        pump(1);
+        bool ack = false;
+        while (true) {
+          const size_t n = sta.recv_eth(rx, sizeof(rx));
+          if (n == 0U) break;
+          if (n < 54U || rx[12] != 0x08U || rx[13] != 0x00U || rx[23] != 6U) {
+            continue;
+          }
+          const uint8_t* tcp = rx + 34U;
+          const uint16_t dp =
+              static_cast<uint16_t>((static_cast<uint16_t>(tcp[2]) << 8) | tcp[3]);
+          if (dp != port) continue;
+          const uint16_t ip_tot =
+              static_cast<uint16_t>((static_cast<uint16_t>(rx[16]) << 8) | rx[17]);
+          const size_t thlen = static_cast<size_t>((tcp[12] >> 4) & 0x0FU) * 4U;
+          const size_t dlen =
+              (ip_tot > 20U + thlen) ? static_cast<size_t>(ip_tot - 20U - thlen) : 0U;
+          const uint32_t seg_seq = (static_cast<uint32_t>(tcp[4]) << 24) |
+                                   (static_cast<uint32_t>(tcp[5]) << 16) |
+                                   (static_cast<uint32_t>(tcp[6]) << 8) | tcp[7];
+          if (dlen > 0U && seg_seq == a) {
+            resp.append(reinterpret_cast<const char*>(tcp + thlen), dlen);
+            a += static_cast<uint32_t>(dlen);
+            ack = true;
+          }
+          if ((tcp[13] & 0x01U) != 0U) {
+            a++;
+            done = true;
+            ack = true;
+          }
+          if ((tcp[13] & 0x04U) != 0U) {
+            done = true;
+          }
+        }
+        if (ack) {
+          auto apkt = build_eth_ipv4_tcp(ap_mac, sta_mac, offered_ip,
+                                         board::kApIp, port, 80U, s, a,
+                                         done ? 0x11U : 0x10U, 8192U, nullptr, 0U);
+          assert(sta.send_eth(apkt.data(), apkt.size()));
+        }
+      }
+      pump(2);
+      return resp;
+    };
+
+    // 8a) Disallowed Origin on /ws -> 403 Forbidden (no upgrade)
+    const std::string r_evil_ws = run_http_once(
+        45020U,
+        "GET /ws HTTP/1.1\r\n"
+        "Host: 10.65.82.1\r\n"
+        "Origin: https://evil.example\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+    assert(r_evil_ws.find("403 Forbidden") != std::string::npos);
+    assert(r_evil_ws.find("Access-Control-Allow-Origin: *") == std::string::npos);
+    assert(net.ws_client_count() == 1U);  // Still only the legitimate client
+
+    // 8b) Allowed Origin https://twai-bridge.e76.ch on /api/status -> reflected CORS
+    const std::string r_ok_cors = run_http_once(
+        45021U,
+        "GET /api/status HTTP/1.1\r\n"
+        "Host: 10.65.82.1\r\n"
+        "Origin: https://twai-bridge.e76.ch\r\n\r\n");
+    assert(r_ok_cors.find("200 OK") != std::string::npos);
+    assert(r_ok_cors.find("Access-Control-Allow-Origin: https://twai-bridge.e76.ch") !=
+           std::string::npos);
+    assert(r_ok_cors.find("Vary: Origin") != std::string::npos);
+    assert(r_ok_cors.find("Access-Control-Allow-Origin: *") == std::string::npos);
+
+    // 8c) H2: Content-Length integer overflow -> 400 Bad Request
+    const std::string r_bad_cl = run_http_once(
+        45022U,
+        "POST /api/config HTTP/1.1\r\n"
+        "Host: 10.65.82.1\r\n"
+        "Origin: http://10.65.82.1\r\n"
+        "Content-Length: 4294967295\r\n\r\n{}");
+    assert(r_bad_cl.find("400 Bad Request") != std::string::npos);
+
+    // 8d) NET-16: HEAD / returns headers with Content-Length and empty body
+    const std::string r_head = run_http_once(
+        45023U, "HEAD / HTTP/1.1\r\nHost: 10.65.82.1\r\n\r\n");
+    assert(r_head.find("200 OK") != std::string::npos);
+    assert(r_head.find("Content-Encoding: gzip") != std::string::npos);
+    const size_t hsep = r_head.find("\r\n\r\n");
+    assert(hsep != std::string::npos && hsep + 4U == r_head.size());
+    std::printf("  PASS  HTTP C2 Origin allowlist, H2 Content-Length guard, NET-16 HEAD\n");
+
+    // 9) H12 & NET-4: Stalled WS client stops ACKing -> per-slot cap prevents
+    //    TCP_SND_QUEUELEN starvation so HTTP /api/status stays responsive and
+    //    stalled WS slot is aborted cleanly after 5 s with zero ASan issues!
+    uint8_t burst_env[32]{};
+    burst_env[0] = 0x35U;
+    burst_env[1] = 0x29U;
+    for (int i = 0; i < 160; i++) {
+      burst_env[4] = static_cast<uint8_t>(i);
+      net.broadcast_ws_binary(burst_env, sizeof(burst_env));
+    }
+    // HTTP /api/status must STILL succeed immediately while WS #1 is stalled!
+    const std::string r_during_stall = run_http_once(
+        45024U, "GET /api/status HTTP/1.1\r\nHost: 10.65.82.1\r\n\r\n");
+    assert(r_during_stall.find("200 OK") != std::string::npos);
+    assert(r_during_stall.find("{\"type\":\"status\",\"ok\":true}") !=
+           std::string::npos);
+
+    // Advance virtual clock in 250 ms lwIP timer steps (> 6 s total) without
+    // ACKing client #1 -> stall detector aborts it via tcp_abort (ERR_ABRT)!
+    for (int i = 0; i < 40 && net.ws_client_count() > 0U; i++) {
+      g_test_now_us += 250000ULL;
+      net.poll(g_test_now_us);
+      sta.poll(g_test_now_us);
+    }
+    assert(net.ws_client_count() == 0U);
+    std::printf("  PASS  H12/NET-4 stalled WS client capped, HTTP responsive, clean stall abort\n");
   }
 
   std::printf("All end-to-end lwIP DHCP/ARP/ICMP/HTTP/WS integration tests passed!\n");

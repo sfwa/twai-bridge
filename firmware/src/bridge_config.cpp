@@ -5,6 +5,7 @@
 
 #include "board_config.hpp"
 #include "mucore/core/crc.hpp"
+#include "mucore/wifi/crypto.hpp"
 #include "version.hpp"
 
 namespace twai_bridge {
@@ -13,6 +14,11 @@ namespace {
 
 bool is_valid_fixed_bitrate(uint32_t br) {
   return br == 1000000U || br == 500000U || br == 250000U || br == 125000U;
+}
+
+bool is_json_delim(char c) {
+  return c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t' ||
+         c == '\r' || c == '\n';
 }
 
 bool json_find_value(const char* json, size_t len, const char* key,
@@ -54,53 +60,115 @@ bool json_find_value(const char* json, size_t len, const char* key,
   return false;
 }
 
-bool json_get_int(const char* json, size_t len, const char* key,
-                  int32_t& out_val) {
+enum class JsonFieldStatus : uint8_t {
+  absent = 0,
+  ok,
+  invalid,
+};
+
+// Overflow-safe, strict integer parser (rejects floats, exponents like `1e2`,
+// trailing garbage, and signed/unsigned overflow).
+JsonFieldStatus json_get_int_strict(const char* json, size_t len,
+                                    const char* key, int32_t& out_val) {
   const char* p = nullptr;
   size_t rem = 0U;
-  if (!json_find_value(json, len, key, p, rem) || rem == 0U) return false;
+  if (!json_find_value(json, len, key, p, rem)) return JsonFieldStatus::absent;
+  if (rem == 0U) return JsonFieldStatus::invalid;
   bool neg = false;
   size_t i = 0U;
   if (p[i] == '-') {
     neg = true;
     i++;
   }
-  if (i >= rem || p[i] < '0' || p[i] > '9') return false;
-  uint32_t acc = 0U;
+  if (i >= rem || p[i] < '0' || p[i] > '9') return JsonFieldStatus::invalid;
+  uint64_t acc = 0ULL;
+  const uint64_t limit = neg ? 2147483648ULL : 2147483647ULL;
   while (i < rem && p[i] >= '0' && p[i] <= '9') {
-    acc = acc * 10U + static_cast<uint32_t>(p[i] - '0');
+    acc = acc * 10ULL + static_cast<uint64_t>(p[i] - '0');
+    if (acc > limit) return JsonFieldStatus::invalid;
     i++;
   }
-  out_val = neg ? -static_cast<int32_t>(acc) : static_cast<int32_t>(acc);
-  return true;
+  if (i < rem && !is_json_delim(p[i])) {
+    return JsonFieldStatus::invalid;  // Rejects 1e2, 7.5, 12abc
+  }
+  if (neg) {
+    out_val = (acc == 2147483648ULL) ? (-2147483647 - 1)
+                                     : -static_cast<int32_t>(acc);
+  } else {
+    out_val = static_cast<int32_t>(acc);
+  }
+  return JsonFieldStatus::ok;
 }
 
-bool json_get_string(const char* json, size_t len, const char* key, char* out,
-                     size_t out_cap) {
+JsonFieldStatus json_get_bool_strict(const char* json, size_t len,
+                                     const char* key, bool& out_val) {
   const char* p = nullptr;
   size_t rem = 0U;
-  if (!json_find_value(json, len, key, p, rem) || rem < 2U || p[0] != '"') {
-    return false;
+  if (!json_find_value(json, len, key, p, rem)) return JsonFieldStatus::absent;
+  if (rem >= 4U && std::memcmp(p, "true", 4U) == 0 &&
+      (rem == 4U || is_json_delim(p[4]))) {
+    out_val = true;
+    return JsonFieldStatus::ok;
   }
+  if (rem >= 5U && std::memcmp(p, "false", 5U) == 0 &&
+      (rem == 5U || is_json_delim(p[5]))) {
+    out_val = false;
+    return JsonFieldStatus::ok;
+  }
+  return JsonFieldStatus::invalid;
+}
+
+// Strict JSON string parser: returns `invalid` on non-string value,
+// unterminated string, unsupported `\u` escape, or string longer than
+// `out_cap - 1` bytes (no silent truncation).
+JsonFieldStatus json_get_string_strict(const char* json, size_t len,
+                                       const char* key, char* out,
+                                       size_t out_cap) {
+  const char* p = nullptr;
+  size_t rem = 0U;
+  if (!json_find_value(json, len, key, p, rem)) return JsonFieldStatus::absent;
+  if (rem < 2U || p[0] != '"') return JsonFieldStatus::invalid;
   size_t i = 1U;
   size_t w = 0U;
   while (i < rem && p[i] != '"') {
     char ch = p[i++];
-    if (ch == '\\' && i < rem) {
+    if (ch == '\\') {
+      if (i >= rem) return JsonFieldStatus::invalid;
       const char esc = p[i++];
       if (esc == '"' || esc == '\\' || esc == '/') ch = esc;
       else if (esc == 'n') ch = '\n';
       else if (esc == 'r') ch = '\r';
       else if (esc == 't') ch = '\t';
-      else ch = esc;
+      else if (esc == 'b') ch = '\b';
+      else if (esc == 'f') ch = '\f';
+      else if (esc == 'u') {
+        // Parse 4-hex ASCII BMP escape (\u0020..\u007E) cleanly; reject
+        // malformed or control/non-ASCII escapes rather than mangling.
+        if (i + 4U > rem) return JsonFieldStatus::invalid;
+        uint32_t cp = 0U;
+        for (int k = 0; k < 4; k++) {
+          const char h = p[i++];
+          uint32_t nib = 0U;
+          if (h >= '0' && h <= '9') nib = static_cast<uint32_t>(h - '0');
+          else if (h >= 'a' && h <= 'f') nib = static_cast<uint32_t>(h - 'a' + 10);
+          else if (h >= 'A' && h <= 'F') nib = static_cast<uint32_t>(h - 'A' + 10);
+          else return JsonFieldStatus::invalid;
+          cp = (cp << 4) | nib;
+        }
+        if (cp < 0x20U || cp > 0x7EU) return JsonFieldStatus::invalid;
+        ch = static_cast<char>(cp);
+      } else {
+        return JsonFieldStatus::invalid;
+      }
     }
-    if (w + 1U < out_cap) {
-      out[w++] = ch;
+    if (w + 1U >= out_cap) {
+      return JsonFieldStatus::invalid;  // Reject oversize strings (no silent truncation)
     }
+    out[w++] = ch;
   }
-  if (i >= rem || p[i] != '"') return false;
+  if (i >= rem || p[i] != '"') return JsonFieldStatus::invalid;
   out[w] = '\0';
-  return true;
+  return JsonFieldStatus::ok;
 }
 
 bool append_json_escaped(char* out, size_t cap, size_t& pos, const char* s) {
@@ -144,19 +212,16 @@ const char* node_mode_to_str(NodeMode mode) {
     case NodeMode::dynamic_client:
       return "dynamic";
   }
-  return "allocator";
+  return "static";
 }
 
-void BridgeConfig::set_default_wifi_from_mac(const uint8_t mac[6]) {
+void BridgeConfig::set_default_ssid_from_mac(const uint8_t mac[6]) {
   static constexpr char kHexUp[17] = "0123456789ABCDEF";
-  static constexpr char kHexLo[17] = "0123456789abcdef";
   const uint8_t b3 = mac != nullptr ? mac[3] : 0U;
   const uint8_t b4 = mac != nullptr ? mac[4] : 0U;
   const uint8_t b5 = mac != nullptr ? mac[5] : 0U;
 
   std::memset(wifi_ssid, 0, sizeof(wifi_ssid));
-  std::memset(wifi_password, 0, sizeof(wifi_password));
-
   // "twai-bridge XXXXXX" (18 chars)
   std::memcpy(wifi_ssid, "twai-bridge ", 12U);
   wifi_ssid[12] = kHexUp[(b3 >> 4) & 0x0FU];
@@ -166,16 +231,37 @@ void BridgeConfig::set_default_wifi_from_mac(const uint8_t mac[6]) {
   wifi_ssid[16] = kHexUp[(b5 >> 4) & 0x0FU];
   wifi_ssid[17] = kHexUp[b5 & 0x0FU];
   wifi_ssid[18] = '\0';
+}
 
-  // "twai-xxxxxx" (11 chars, meets WPA2-PSK >= 8 char minimum)
-  std::memcpy(wifi_password, "twai-", 5U);
-  wifi_password[5] = kHexLo[(b3 >> 4) & 0x0FU];
-  wifi_password[6] = kHexLo[b3 & 0x0FU];
-  wifi_password[7] = kHexLo[(b4 >> 4) & 0x0FU];
-  wifi_password[8] = kHexLo[b4 & 0x0FU];
-  wifi_password[9] = kHexLo[(b5 >> 4) & 0x0FU];
-  wifi_password[10] = kHexLo[b5 & 0x0FU];
-  wifi_password[11] = '\0';
+void BridgeConfig::set_random_wifi_password(const uint8_t* entropy,
+                                            size_t entropy_len) {
+  // 32-character unambiguous alphabet (5 bits/char x 12 chars = 60 bits of
+  // entropy), formatted as "xxxx-xxxx-xxxx" (14 chars, >= 8 char WPA2 min).
+  static constexpr char kAlphabet[33] = "abcdefghijkmnpqrstuvwxyz23456789";
+
+  // Stretch/whiten raw TRNG entropy via SHA-1 so every output character has
+  // uniform distribution even if hardware bits have slight bias.
+  uint8_t digest[20]{};
+  uint8_t domain[8] = {'T', 'W', 'A', 'I', 'P', 'S', 'K', '1'};
+  mucore::wifi::crypto::Sha1Ctx sha{};
+  mucore::wifi::crypto::sha1_init(sha);
+  mucore::wifi::crypto::sha1_update(sha, domain, sizeof(domain));
+  mucore::wifi::crypto::sha1_update(
+      sha, reinterpret_cast<const uint8_t*>(wifi_ssid), std::strlen(wifi_ssid));
+  if (entropy != nullptr && entropy_len > 0U) {
+    mucore::wifi::crypto::sha1_update(sha, entropy, entropy_len);
+  }
+  mucore::wifi::crypto::sha1_final(sha, digest);
+
+  std::memset(wifi_password, 0, sizeof(wifi_password));
+  size_t w = 0U;
+  for (size_t i = 0U; i < 12U; i++) {
+    if (i == 4U || i == 8U) {
+      wifi_password[w++] = '-';
+    }
+    wifi_password[w++] = kAlphabet[digest[i] & 0x1FU];
+  }
+  wifi_password[w] = '\0';
 }
 
 BridgeConfig BridgeConfig::defaults() {
@@ -183,19 +269,24 @@ BridgeConfig BridgeConfig::defaults() {
   return defaults_for_mac(kZeroMac);
 }
 
-BridgeConfig BridgeConfig::defaults_for_mac(const uint8_t mac[6]) {
+BridgeConfig BridgeConfig::defaults_for_mac(const uint8_t mac[6],
+                                            const uint8_t* entropy,
+                                            size_t entropy_len) {
   BridgeConfig c{};
   c.magic = kMagic;
   c.seq = 0U;
   c.version = kVersion;
-  c.node_mode = static_cast<uint8_t>(NodeMode::allocator);
+  // Default to `static` (not `allocator`) so plugging into an existing vehicle
+  // CAN bus never conflicts with the flight controller's node ID allocator.
+  c.node_mode = static_cast<uint8_t>(NodeMode::static_id);
   c.static_node_id = 127U;
   c.preferred_node_id = 0U;
   c.allocator_min_id = 1U;
   c.allocator_max_id = 125U;
   c.wifi_channel = 6U;
   c.can_bitrate = 1000000U;
-  c.set_default_wifi_from_mac(mac);
+  c.set_default_ssid_from_mac(mac);
+  c.set_random_wifi_password(entropy, entropy_len);
   c.update_crc();
   return c;
 }
@@ -204,7 +295,7 @@ void BridgeConfig::clamp() {
   magic = kMagic;
   version = kVersion;
   if (node_mode > static_cast<uint8_t>(NodeMode::dynamic_client)) {
-    node_mode = static_cast<uint8_t>(NodeMode::allocator);
+    node_mode = static_cast<uint8_t>(NodeMode::static_id);
   }
   if (static_node_id < 1U || static_node_id > 127U) static_node_id = 127U;
   if (preferred_node_id > 125U) preferred_node_id = 0U;
@@ -227,8 +318,6 @@ void BridgeConfig::clamp() {
   wifi_password[sizeof(wifi_password) - 1U] = '\0';
   const size_t pw_len = std::strlen(wifi_password);
   if (pw_len > 0U && pw_len < 8U) {
-    // Reject invalid short WPA2-PSK passphrases by falling back to open AP
-    // only on corrupt flash; API rejects 1..7 chars before saving.
     wifi_password[0] = '\0';
   }
 }
@@ -256,61 +345,144 @@ bool apply_config_json_patch(const char* json, size_t len,
   char str_buf[65]{};
   int32_t iv = 0;
 
-  if (json_get_string(json, len, "node_mode", str_buf, sizeof(str_buf))) {
-    if (std::strcmp(str_buf, "allocator") == 0) {
-      next.node_mode = static_cast<uint8_t>(NodeMode::allocator);
-    } else if (std::strcmp(str_buf, "static") == 0) {
-      next.node_mode = static_cast<uint8_t>(NodeMode::static_id);
-    } else if (std::strcmp(str_buf, "dynamic") == 0) {
-      next.node_mode = static_cast<uint8_t>(NodeMode::dynamic_client);
+  // node_mode
+  {
+    const auto st =
+        json_get_string_strict(json, len, "node_mode", str_buf, sizeof(str_buf));
+    if (st == JsonFieldStatus::invalid) return false;
+    if (st == JsonFieldStatus::ok) {
+      if (std::strcmp(str_buf, "allocator") == 0) {
+        next.node_mode = static_cast<uint8_t>(NodeMode::allocator);
+      } else if (std::strcmp(str_buf, "static") == 0) {
+        next.node_mode = static_cast<uint8_t>(NodeMode::static_id);
+      } else if (std::strcmp(str_buf, "dynamic") == 0) {
+        next.node_mode = static_cast<uint8_t>(NodeMode::dynamic_client);
+      } else {
+        return false;
+      }
     }
   }
-  if (json_get_int(json, len, "static_node_id", iv) && iv >= 1 && iv <= 127) {
-    next.static_node_id = static_cast<uint8_t>(iv);
+
+  // static_node_id (1..127)
+  {
+    const auto st = json_get_int_strict(json, len, "static_node_id", iv);
+    if (st == JsonFieldStatus::invalid) return false;
+    if (st == JsonFieldStatus::ok) {
+      if (iv < 1 || iv > 127) return false;
+      next.static_node_id = static_cast<uint8_t>(iv);
+    }
   }
-  if (json_get_int(json, len, "preferred_node_id", iv) && iv >= 0 &&
-      iv <= 125) {
-    next.preferred_node_id = static_cast<uint8_t>(iv);
+
+  // preferred_node_id (0..125)
+  {
+    const auto st = json_get_int_strict(json, len, "preferred_node_id", iv);
+    if (st == JsonFieldStatus::invalid) return false;
+    if (st == JsonFieldStatus::ok) {
+      if (iv < 0 || iv > 125) return false;
+      next.preferred_node_id = static_cast<uint8_t>(iv);
+    }
   }
-  if (json_get_int(json, len, "allocator_min_id", iv) && iv >= 1 && iv <= 125) {
-    next.allocator_min_id = static_cast<uint8_t>(iv);
+
+  // allocator_min_id / allocator_max_id (1..125, min <= max)
+  {
+    const auto st = json_get_int_strict(json, len, "allocator_min_id", iv);
+    if (st == JsonFieldStatus::invalid) return false;
+    if (st == JsonFieldStatus::ok) {
+      if (iv < 1 || iv > 125) return false;
+      next.allocator_min_id = static_cast<uint8_t>(iv);
+    }
   }
-  if (json_get_int(json, len, "allocator_max_id", iv) && iv >= 1 && iv <= 125) {
-    next.allocator_max_id = static_cast<uint8_t>(iv);
+  {
+    const auto st = json_get_int_strict(json, len, "allocator_max_id", iv);
+    if (st == JsonFieldStatus::invalid) return false;
+    if (st == JsonFieldStatus::ok) {
+      if (iv < 1 || iv > 125) return false;
+      next.allocator_max_id = static_cast<uint8_t>(iv);
+    }
   }
-  if (json_get_int(json, len, "can_bitrate", iv)) {
-    const uint32_t br = iv < 0 ? 0U : static_cast<uint32_t>(iv);
-    if (br == 0U || is_valid_fixed_bitrate(br)) {
+  if (next.allocator_min_id > next.allocator_max_id) return false;
+
+  // can_bitrate (0 = auto unless allocator, or 125k/250k/500k/1M)
+  {
+    const auto st = json_get_int_strict(json, len, "can_bitrate", iv);
+    if (st == JsonFieldStatus::invalid) return false;
+    if (st == JsonFieldStatus::ok) {
+      if (iv < 0) return false;
+      const auto br = static_cast<uint32_t>(iv);
+      if (br != 0U && !is_valid_fixed_bitrate(br)) return false;
+      if (br == 0U && next.mode() == NodeMode::allocator) return false;
       next.can_bitrate = br;
     }
   }
-  if (json_get_int(json, len, "wifi_channel", iv) && iv >= 1 && iv <= 13) {
-    next.wifi_channel = static_cast<uint8_t>(iv);
+  if (next.can_bitrate == 0U && next.mode() == NodeMode::allocator) {
+    return false;
   }
-  if (json_get_string(json, len, "wifi_ssid", str_buf, sizeof(str_buf))) {
-    if (str_buf[0] == '\0') {
-      BridgeConfig def = BridgeConfig::defaults_for_mac(chip_mac);
-      std::memcpy(next.wifi_ssid, def.wifi_ssid, sizeof(next.wifi_ssid));
-    } else {
-      const size_t slen = std::strlen(str_buf);
-      const size_t copy_len =
-          slen < (sizeof(next.wifi_ssid) - 1U) ? slen : (sizeof(next.wifi_ssid) - 1U);
-      std::memset(next.wifi_ssid, 0, sizeof(next.wifi_ssid));
-      std::memcpy(next.wifi_ssid, str_buf, copy_len);
+
+  // can_fd (ESP32-C3 TWAI is classic CAN only; reject can_fd: true)
+  {
+    bool fd = false;
+    const auto st = json_get_bool_strict(json, len, "can_fd", fd);
+    if (st == JsonFieldStatus::invalid) return false;
+    if (st == JsonFieldStatus::ok && fd) return false;
+  }
+
+  // wifi_channel (1..13)
+  {
+    const auto st = json_get_int_strict(json, len, "wifi_channel", iv);
+    if (st == JsonFieldStatus::invalid) return false;
+    if (st == JsonFieldStatus::ok) {
+      if (iv < 1 || iv > 13) return false;
+      next.wifi_channel = static_cast<uint8_t>(iv);
     }
   }
-  if (json_get_string(json, len, "wifi_password", str_buf, sizeof(str_buf))) {
-    const size_t pw_len = std::strlen(str_buf);
-    if (pw_len > 0U && (pw_len < 8U || pw_len > 63U)) {
-      return false;
+
+  // wifi_ssid (empty resets to MAC default; otherwise 1..32 UTF-8 bytes)
+  {
+    const auto st = json_get_string_strict(json, len, "wifi_ssid", str_buf,
+                                           sizeof(next.wifi_ssid));
+    if (st == JsonFieldStatus::invalid) return false;
+    if (st == JsonFieldStatus::ok) {
+      if (str_buf[0] == '\0') {
+        next.set_default_ssid_from_mac(chip_mac);
+      } else {
+        std::memset(next.wifi_ssid, 0, sizeof(next.wifi_ssid));
+        std::memcpy(next.wifi_ssid, str_buf, std::strlen(str_buf));
+      }
     }
-    std::memset(next.wifi_password, 0, sizeof(next.wifi_password));
-    std::memcpy(next.wifi_password, str_buf, pw_len);
+  }
+
+  // wifi_open (must be explicitly true to clear WPA2 password)
+  bool wifi_open = false;
+  {
+    const auto st = json_get_bool_strict(json, len, "wifi_open", wifi_open);
+    if (st == JsonFieldStatus::invalid) return false;
+  }
+
+  // wifi_password (8..63 bytes; empty string leaves password UNCHANGED unless
+  // wifi_open == true, preventing accidental open-AP downgrades!)
+  {
+    const auto st = json_get_string_strict(json, len, "wifi_password", str_buf,
+                                           sizeof(next.wifi_password));
+    if (st == JsonFieldStatus::invalid) return false;
+    if (st == JsonFieldStatus::ok) {
+      const size_t pw_len = std::strlen(str_buf);
+      if (pw_len == 0U) {
+        if (wifi_open) {
+          std::memset(next.wifi_password, 0, sizeof(next.wifi_password));
+        }
+      } else {
+        if (pw_len < 8U || pw_len > 63U) return false;
+        std::memset(next.wifi_password, 0, sizeof(next.wifi_password));
+        std::memcpy(next.wifi_password, str_buf, pw_len);
+      }
+    } else if (wifi_open) {
+      std::memset(next.wifi_password, 0, sizeof(next.wifi_password));
+    }
   }
 
   next.clamp();
   if (next.wifi_ssid[0] == '\0') {
-    next.set_default_wifi_from_mac(chip_mac);
+    next.set_default_ssid_from_mac(chip_mac);
   }
   next.update_crc();
 
@@ -333,10 +505,11 @@ bool apply_config_json_patch(const char* json, size_t len,
 size_t format_status_json(const BridgeConfig& cfg, uint8_t active_node_id,
                           uint32_t active_bitrate,
                           const AllocationEntry* allocs, size_t alloc_count,
-                          const BridgeStats& stats, char* out, size_t out_cap) {
-  if (out == nullptr || out_cap < 256U) return 0U;
+                          const BridgeStats& stats, char* out, size_t out_cap,
+                          bool include_wifi_password) {
+  if (out == nullptr || out_cap < 512U) return 0U;
   size_t pos = 0U;
-  char tmp[768];
+  char tmp[832];
 
   std::snprintf(
       tmp, sizeof(tmp),
@@ -351,8 +524,23 @@ size_t format_status_json(const BridgeConfig& cfg, uint8_t active_node_id,
       board::kDroneCanMcastBus, board::kDroneCanUdpPort);
   if (!append_fmt(out, out_cap, pos, tmp)) return 0U;
   if (!append_json_escaped(out, out_cap, pos, cfg.wifi_ssid)) return 0U;
-  if (!append_fmt(out, out_cap, pos, ",\"wifi_password\":")) return 0U;
-  if (!append_json_escaped(out, out_cap, pos, cfg.wifi_password)) return 0U;
+
+  const bool pw_set = (cfg.wifi_password[0] != '\0');
+  if (include_wifi_password) {
+    if (!append_fmt(out, out_cap, pos, ",\"wifi_password\":")) return 0U;
+    if (!append_json_escaped(out, out_cap, pos, cfg.wifi_password)) return 0U;
+    if (!append_fmt(out, out_cap, pos,
+                    pw_set ? ",\"wifi_password_set\":true,\"wifi_password_visible\":true"
+                           : ",\"wifi_password_set\":false,\"wifi_password_visible\":true")) {
+      return 0U;
+    }
+  } else {
+    if (!append_fmt(out, out_cap, pos,
+                    pw_set ? ",\"wifi_password_set\":true,\"wifi_password_visible\":false"
+                           : ",\"wifi_password_set\":false,\"wifi_password_visible\":false")) {
+      return 0U;
+    }
+  }
 
   std::snprintf(
       tmp, sizeof(tmp),
@@ -370,23 +558,13 @@ size_t format_status_json(const BridgeConfig& cfg, uint8_t active_node_id,
       static_cast<unsigned>(cfg.allocator_max_id));
   if (!append_fmt(out, out_cap, pos, tmp)) return 0U;
 
-  static constexpr char kHex[17] = "0123456789ABCDEF";
-  for (size_t i = 0; i < alloc_count && allocs != nullptr; i++) {
-    char uid_hex[33]{};
-    for (size_t b = 0; b < 16U; b++) {
-      uid_hex[b * 2U] = kHex[(allocs[i].unique_id[b] >> 4) & 0x0FU];
-      uid_hex[b * 2U + 1U] = kHex[allocs[i].unique_id[b] & 0x0FU];
-    }
-    std::snprintf(tmp, sizeof(tmp), "%s{\"node_id\":%u,\"unique_id\":\"%s\"}",
-                  i > 0U ? "," : "", static_cast<unsigned>(allocs[i].node_id),
-                  uid_hex);
-    if (!append_fmt(out, out_cap, pos, tmp)) return 0U;
-  }
-
-  std::snprintf(
+  // Format stats tail into `tmp` first so we know its exact byte size and
+  // gracefully cap the allocation array instead of ever failing with 0 bytes.
+  const int stats_len_i = std::snprintf(
       tmp, sizeof(tmp),
-      "],\"stats\":{\"rx_frames\":%lu,\"tx_frames\":%lu,\"bus_errors\":%lu,"
-      "\"rx_drops\":%lu,\"wifi_beacons_tx\":%lu,\"wifi_probe_resp_tx\":%lu,"
+      "\"stats\":{\"rx_frames\":%lu,\"tx_frames\":%lu,\"tx_drops\":%lu,"
+      "\"fd_rejected\":%lu,\"bus_errors\":%lu,\"rx_drops\":%lu,"
+      "\"wifi_beacons_tx\":%lu,\"wifi_probe_resp_tx\":%lu,"
       "\"wifi_clients\":%lu,\"wifi_auth_ok\":%lu,\"wifi_assoc_ok\":%lu,"
       "\"wifi_hs_ok\":%lu,\"wifi_hs_fail\":%lu,\"wifi_data_rx\":%lu,"
       "\"wifi_data_tx\":%lu,\"wifi_decrypt_fail\":%lu,\"wifi_replay_drop\":%lu,"
@@ -398,6 +576,8 @@ size_t format_status_json(const BridgeConfig& cfg, uint8_t active_node_id,
       "\"wifi_tx_retry_drops\":%lu,\"wifi_tx_pmd\":%lu}}",
       static_cast<unsigned long>(stats.rx_frames),
       static_cast<unsigned long>(stats.tx_frames),
+      static_cast<unsigned long>(stats.tx_drops),
+      static_cast<unsigned long>(stats.fd_rejected),
       static_cast<unsigned long>(stats.bus_errors),
       static_cast<unsigned long>(stats.rx_drops),
       static_cast<unsigned long>(stats.wifi_beacons_tx),
@@ -429,6 +609,37 @@ size_t format_status_json(const BridgeConfig& cfg, uint8_t active_node_id,
       static_cast<unsigned long>(stats.wifi_tx_retries),
       static_cast<unsigned long>(stats.wifi_tx_retry_drops),
       static_cast<unsigned long>(stats.wifi_tx_pmd));
+  if (stats_len_i <= 0) return 0U;
+  const size_t tail_reserve = static_cast<size_t>(stats_len_i) + 40U;
+
+  static constexpr char kHex[17] = "0123456789ABCDEF";
+  bool allocs_truncated = false;
+  char entry[80];
+  for (size_t i = 0; i < alloc_count && allocs != nullptr; i++) {
+    char uid_hex[33]{};
+    for (size_t b = 0; b < 16U; b++) {
+      uid_hex[b * 2U] = kHex[(allocs[i].unique_id[b] >> 4) & 0x0FU];
+      uid_hex[b * 2U + 1U] = kHex[allocs[i].unique_id[b] & 0x0FU];
+    }
+    const int elen = std::snprintf(
+        entry, sizeof(entry), "%s{\"node_id\":%u,\"unique_id\":\"%s\"}",
+        i > 0U ? "," : "", static_cast<unsigned>(allocs[i].node_id), uid_hex);
+    if (elen <= 0 ||
+        pos + static_cast<size_t>(elen) + tail_reserve >= out_cap) {
+      allocs_truncated = true;
+      break;
+    }
+    if (!append_fmt(out, out_cap, pos, entry)) {
+      allocs_truncated = true;
+      break;
+    }
+  }
+
+  if (!append_fmt(out, out_cap, pos,
+                  allocs_truncated ? "],\"allocations_truncated\":true,"
+                                   : "],\"allocations_truncated\":false,")) {
+    return 0U;
+  }
   if (!append_fmt(out, out_cap, pos, tmp)) return 0U;
 
   return pos;

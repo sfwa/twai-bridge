@@ -281,10 +281,11 @@ export function defaultBridgeHost() {
 }
 
 export class BridgeTransport {
-  constructor(wasm, { onFrame, onStatus, onStateChange, onError }) {
+  constructor(wasm, { onFrame, onStatus, onControlError, onStateChange, onError }) {
     this.wasm = wasm;
     this.onFrame = onFrame;
     this.onStatus = onStatus || (() => {});
+    this.onControlError = onControlError || (() => {});
     this.onStateChange = onStateChange || (() => {});
     this.onError = onError || (() => {});
 
@@ -296,6 +297,9 @@ export class BridgeTransport {
     this.serialReader = null;
     this.serialWriter = null;
     this._serialWriteQueue = Promise.resolve();
+    this._serialClosePromise = Promise.resolve();
+    this._connectSeq = 0;
+    this._wsErrorToasted = false;
     this._serialEncoder = new TextEncoder();
     this._serialDecoder = new TextDecoder('utf-8', { fatal: false });
     this._onSerialDisconnect = null;
@@ -308,6 +312,8 @@ export class BridgeTransport {
       const msg = JSON.parse(text);
       if (msg && msg.type === 'status') {
         this.onStatus(msg);
+      } else if (msg && msg.type === 'error') {
+        this.onControlError(msg.error || 'Bridge rejected command');
       }
     } catch {
       // Ignore malformed JSON control frames.
@@ -329,46 +335,46 @@ export class BridgeTransport {
   connectWebSocket(host) {
     this.disconnect();
     this.host = String(host || defaultBridgeHost()).trim().replace(/^https?:\/\//, '').replace(/^wss?:\/\//, '').replace(/\/+$/, '');
-    const isHttps = typeof window !== 'undefined' && window.location?.protocol === 'https:';
-    const isPlainIp = /^\d{1,3}(\.\d{1,3}){3}(:\d+)?$/.test(this.host);
-    if (isHttps && isPlainIp) {
-      this.onError(
-        `HTTPS pages cannot open insecure ws://${this.host}/ws (browser Mixed Content policy). ` +
-        `Select "USB Serial device…" in the connection menu and click Connect, or open http://${this.host}/ directly over Wi-Fi.`
-      );
-      return;
-    }
+    this._wsErrorToasted = false;
     this._shouldReconnect = true;
     this._openSocket();
   }
 
   _openSocket() {
     if (!this._shouldReconnect) return;
+    const seq = ++this._connectSeq;
     this.mode = 'connecting';
     this.onStateChange({ mode: this.mode, host: this.host });
 
-    const proto = (typeof window !== 'undefined' && window.location?.protocol === 'https:') ? 'wss' : 'ws';
-    const url = `${proto}://${this.host}/ws`;
+    // WEBP-12: ESP32-C3 serves plain ws:// (never TLS), and Chromium permits
+    // ws:// to loopback and private local-network IPs with user consent.
+    const url = `ws://${this.host}/ws`;
     let ws;
     try {
       ws = new WebSocket(url);
     } catch (err) {
-      this.onError(`WebSocket error: ${err.message}`);
-      this._scheduleReconnect();
+      this._shouldReconnect = false;
+      this.mode = 'disconnected';
+      this.onStateChange({ mode: this.mode, host: this.host });
+      const hint = (typeof window !== 'undefined' && window.location?.protocol === 'https:')
+        ? ` Browser blocked ws://${this.host}/ws from HTTPS — use "USB Serial device…" or open http://${this.host}/ over Wi-Fi.`
+        : '';
+      this.onError(`WebSocket error: ${err.message}.${hint}`);
       return;
     }
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
 
     ws.onopen = () => {
-      if (this.ws !== ws) return;
+      if (this.ws !== ws || this._connectSeq !== seq) return;
+      this._wsErrorToasted = false;
       this.mode = 'connected';
       this.onStateChange({ mode: this.mode, host: this.host, url });
       this.sendControl({ type: 'get_status' });
     };
 
     ws.onmessage = (ev) => {
-      if (this.ws !== ws) return;
+      if (this.ws !== ws || this._connectSeq !== seq) return;
       if (typeof ev.data === 'string') {
         this._handleControlJsonText(ev.data);
         return;
@@ -377,12 +383,15 @@ export class BridgeTransport {
     };
 
     ws.onerror = () => {
-      if (this.ws !== ws) return;
-      this.onError(`Bridge connection error (${url})`);
+      if (this.ws !== ws || this._connectSeq !== seq) return;
+      if (!this._wsErrorToasted) {
+        this._wsErrorToasted = true;
+        this.onError(`Bridge connection error (${url})`);
+      }
     };
 
     ws.onclose = () => {
-      if (this.ws !== ws) return;
+      if (this.ws !== ws || this._connectSeq !== seq) return;
       this.ws = null;
       if (this._shouldReconnect) {
         this.mode = 'connecting';
@@ -407,6 +416,11 @@ export class BridgeTransport {
       return false;
     }
     this.disconnect();
+    const seq = ++this._connectSeq;
+    // WEBP-13: wait for any previous port teardown before reopening.
+    await this._serialClosePromise.catch(() => {});
+    if (this._connectSeq !== seq) return false;
+
     let port = preferredPort || null;
     if (!port) {
       try {
@@ -416,7 +430,6 @@ export class BridgeTransport {
           ],
         });
       } catch (err) {
-        // Retry without vendor filter if user needs a generic USB-UART adapter or canceled
         if (err && err.name === 'NotFoundError') return false;
         try {
           port = await navigator.serial.requestPort();
@@ -425,6 +438,7 @@ export class BridgeTransport {
         }
       }
     }
+    if (this._connectSeq !== seq) return false;
 
     const desc = preferredDesc || describeSerialPortInfo(port.getInfo ? port.getInfo() : {}, 0);
     this.host = desc.key;
@@ -434,14 +448,16 @@ export class BridgeTransport {
     try {
       await port.open({ baudRate: 115200, bufferSize: 16384 });
     } catch (err) {
-      this.mode = 'disconnected';
-      this.onStateChange({ mode: this.mode, host: desc.key, label: desc.label });
-      this.onError(`Failed to open USB Serial port: ${err.message}`);
+      if (this._connectSeq === seq) {
+        this.mode = 'disconnected';
+        this.onStateChange({ mode: this.mode, host: desc.key, label: desc.label });
+        this.onError(`Failed to open USB Serial port: ${err.message}`);
+      }
       return false;
     }
 
-    if (this.mode !== 'connecting') {
-      // Cancelled while port.open() was pending.
+    if (this._connectSeq !== seq || this.mode !== 'connecting') {
+      // Cancelled or superseded by another connect() while port.open() was pending.
       try { await port.close(); } catch {}
       return false;
     }
@@ -476,22 +492,36 @@ export class BridgeTransport {
       }
     });
 
-    try {
-      while (this.serialPort === port && this.serialReader) {
+    while (this.serialPort === port && port.readable) {
+      if (!this.serialReader) {
+        try {
+          this.serialReader = port.readable.getReader();
+        } catch {
+          break;
+        }
+      }
+      try {
         const { value, done } = await this.serialReader.read();
         if (done) break;
         if (value && value.length) {
           decoder.push(value);
         }
-      }
-    } catch (err) {
-      if (this.serialPort === port) {
+      } catch (err) {
+        if (this.serialPort !== port) break;
+        // WEBP-13: Recover from non-fatal transient framing/overrun errors if
+        // the port readable stream is still available.
+        const transient = err && (err.name === 'BufferOverrunError' || err.name === 'FramingError' || err.name === 'ParityError' || err.name === 'BreakError');
+        try { this.serialReader?.releaseLock(); } catch {}
+        this.serialReader = null;
+        if (transient && port.readable) {
+          continue;
+        }
         this.onError(`USB Serial read error: ${err.message}`);
+        break;
       }
-    } finally {
-      if (this.serialPort === port) {
-        this.disconnect();
-      }
+    }
+    if (this.serialPort === port) {
+      this.disconnect();
     }
   }
 
@@ -522,6 +552,7 @@ export class BridgeTransport {
   }
 
   disconnect() {
+    this._connectSeq++;
     this._shouldReconnect = false;
     clearTimeout(this._reconnectTimer);
     this._reconnectTimer = null;
@@ -546,7 +577,7 @@ export class BridgeTransport {
       if (onDisc) {
         try { port.removeEventListener('disconnect', onDisc); } catch {}
       }
-      Promise.resolve()
+      this._serialClosePromise = Promise.resolve()
         .then(async () => {
           if (reader) {
             try { await reader.cancel(); } catch {}

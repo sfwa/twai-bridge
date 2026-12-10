@@ -8,10 +8,23 @@ import {
 
 export const CONFIG_FORMAT = 'twai-bridge-config-v1';
 export const CONFIG_STORAGE_KEY = 'twai_bridge_config_v1';
+export const CONFIG_SCHEMA_VERSION = 2;
 
 const VALID_TABS = new Set(['monitor', 'nodes', 'bridge', 'logs', 'firmware', 'injector', 'capture', 'plotter']);
 const VALID_BRIDGE_MODES = new Set(['allocator', 'static', 'dynamic']);
 const VALID_BITRATES = new Set([0, 1000000, 500000, 250000, 125000]);
+export const SAFE_HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+const BRIDGE_KEYS = [
+  'node_mode',
+  'static_node_id',
+  'preferred_node_id',
+  'allocator_min_id',
+  'allocator_max_id',
+  'can_bitrate',
+  'wifi_ssid',
+  'wifi_password',
+];
 
 function clampInt(val, min, max, fallback) {
   const n = Number(val);
@@ -30,12 +43,22 @@ function normalizeScale(raw) {
   return { mode, min, max };
 }
 
+export function sanitizeHexColor(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return SAFE_HEX_COLOR_RE.test(trimmed) ? trimmed : null;
+}
+
 export function normalizeConfig(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('Configuration must be a JSON object');
   }
   const conn = raw.connection && typeof raw.connection === 'object' ? raw.connection : {};
-  const br = raw.bridge && typeof raw.bridge === 'object' ? raw.bridge : {};
+  const hasBridge = Boolean(raw.bridge && typeof raw.bridge === 'object' && !Array.isArray(raw.bridge));
+  const br = hasBridge ? raw.bridge : {};
+  const bridgePresentKeys = hasBridge
+    ? BRIDGE_KEYS.filter((k) => Object.prototype.hasOwnProperty.call(br, k) && br[k] !== undefined)
+    : [];
   const ui = raw.ui && typeof raw.ui === 'object' ? raw.ui : {};
   const mon = ui.monitor && typeof ui.monitor === 'object' ? ui.monitor : {};
   const logs = ui.logs && typeof ui.logs === 'object' ? ui.logs : {};
@@ -46,7 +69,7 @@ export function normalizeConfig(raw) {
   const rep = cap.replay && typeof cap.replay === 'object' ? cap.replay : {};
   const plot = ui.plotter && typeof ui.plotter === 'object' ? ui.plotter : {};
 
-  const nodeMode = VALID_BRIDGE_MODES.has(br.node_mode) ? br.node_mode : 'allocator';
+  const nodeMode = VALID_BRIDGE_MODES.has(br.node_mode) ? br.node_mode : 'static';
   const bitrateNum = Number(br.can_bitrate);
   let canBitrate = VALID_BITRATES.has(bitrateNum) ? bitrateNum : 1000000;
   if (nodeMode === 'allocator' && canBitrate === 0) {
@@ -77,18 +100,21 @@ export function normalizeConfig(raw) {
             nodeSpec: typeof t.nodeSpec === 'string' ? t.nodeSpec : '',
             typeName: t.typeName,
             fieldPath: t.fieldPath,
-            color: typeof t.color === 'string' ? t.color : null,
+            // H5: strictly accept only `#rrggbb` colors to block SVG/HTML XSS.
+            color: sanitizeHexColor(t.color),
           }))
         : [],
     }))
     : [];
 
-  return {
+  const out = {
     format: CONFIG_FORMAT,
+    schemaVersion: CONFIG_SCHEMA_VERSION,
     savedAt: typeof raw.savedAt === 'string' ? raw.savedAt : new Date().toISOString(),
     connection: {
       bridgeHost: typeof conn.bridgeHost === 'string' ? conn.bridgeHost.trim() : '',
-      localNodeId: clampInt(conn.localNodeId, 0, 127, 127),
+      // WEBP-19: default GUI node ID to 126 to avoid colliding with bridge #127.
+      localNodeId: clampInt(conn.localNodeId, 0, 127, 126),
       recentTargets: Array.isArray(conn.recentTargets)
         ? conn.recentTargets
           .filter((r) => r && typeof r.value === 'string' && r.value.trim())
@@ -129,14 +155,14 @@ export function normalizeConfig(raw) {
         text: typeof logs.text === 'string' ? logs.text : '',
       },
       firmware: {
-        targetNode: typeof fw.targetNode === 'string' ? fw.targetNode : '42',
+        targetNode: typeof fw.targetNode === 'string' ? fw.targetNode : '',
       },
       injector: {
         typeName: typeof inj.typeName === 'string' ? inj.typeName : 'uavcan.protocol.NodeStatus',
         part: ['message', 'request', 'response'].includes(inj.part) ? inj.part : 'message',
         mode: inj.mode === 'json' ? 'json' : 'form',
         priority: clampInt(inj.priority, 0, 31, 16),
-        srcNode: typeof inj.srcNode === 'string' ? inj.srcNode : '127',
+        srcNode: typeof inj.srcNode === 'string' ? inj.srcNode : '126',
         dstNode: typeof inj.dstNode === 'string' ? inj.dstNode : '42',
         format: inj.format === 'fd' ? 'fd' : 'classic',
         tid: clampInt(inj.tid, -1, 31, -1),
@@ -168,10 +194,22 @@ export function normalizeConfig(raw) {
       },
     },
   };
+  // Non-enumerable import metadata so H6 knows whether `bridge` (and which
+  // keys) actually existed in the source file without polluting serialized JSON.
+  Object.defineProperty(out, '_importMeta', {
+    value: { hasBridge, bridgePresentKeys },
+    enumerable: false,
+    configurable: true,
+  });
+  return out;
 }
 
-export function serializeConfig(cfg) {
+export function serializeConfig(cfg, { includeWifiPassword = false } = {}) {
   const normalized = normalizeConfig({ ...cfg, savedAt: new Date().toISOString() });
+  if (!includeWifiPassword && normalized.bridge) {
+    // APP-22 / C2: never export plaintext Wi-Fi passwords by default.
+    delete normalized.bridge.wifi_password;
+  }
   return JSON.stringify(normalized, null, 2) + '\n';
 }
 
@@ -199,7 +237,20 @@ export function loadConfigFromStorage(storage = globalThis.localStorage) {
   try {
     const raw = storage.getItem(CONFIG_STORAGE_KEY);
     if (!raw) return null;
-    return parseConfigJson(raw);
+    const parsed = JSON.parse(raw);
+    const cfg = parseConfigJson(raw);
+    // One-time migration from v1 localStorage defaults (localNodeId 127 -> 126
+    // to avoid colliding with bridge #127, and capture maxFrames 5000 -> 50000).
+    if (!parsed || Number(parsed.schemaVersion || 1) < CONFIG_SCHEMA_VERSION) {
+      if (cfg.connection.localNodeId === 127) {
+        cfg.connection.localNodeId = 126;
+      }
+      if (cfg.ui.capture.maxFrames === 5000) {
+        cfg.ui.capture.maxFrames = DEFAULT_MAX_FRAMES;
+      }
+      saveConfigToStorage(cfg, storage);
+    }
+    return cfg;
   } catch {
     return null;
   }
@@ -209,6 +260,9 @@ export function saveConfigToStorage(cfg, storage = globalThis.localStorage) {
   if (!storage) return null;
   try {
     const normalized = normalizeConfig({ ...cfg, savedAt: new Date().toISOString() });
+    if (normalized.bridge) {
+      delete normalized.bridge.wifi_password;
+    }
     const text = JSON.stringify(normalized);
     storage.setItem(CONFIG_STORAGE_KEY, text);
     return { bytes: text.length, savedAt: normalized.savedAt };

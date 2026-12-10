@@ -47,6 +47,7 @@ class WifiAp {
   static constexpr size_t kMaxEthFrameBytes = 1522U;
   static constexpr size_t kEthRxQueueDepth = 16U;
   static constexpr size_t kPsQueueDepth = 16U;
+  static constexpr size_t kMcastQueueDepth = 6U;
   static constexpr uint8_t kMaxTxRetries = 4U;
 
   explicit WifiAp(mucore::hal::WifiMac& mac,
@@ -100,6 +101,8 @@ class WifiAp {
     bool ptk_installed = false;
     bool ps_sleeping = false;
     uint8_t ps_poll_credits = 0U;
+    bool has_rx_seq = false;
+    uint16_t last_rx_seq_ctrl = 0U;
     uint64_t tx_pn = 1ULL;
     uint64_t rx_pn[17]{};  // QoS TID 0..15 + non-QoS slot 16
   };
@@ -134,10 +137,15 @@ class WifiAp {
   Client* find_client(const uint8_t mac[6]);
   Client* alloc_client(const uint8_t mac[6], uint64_t now_us);
   void drop_client(Client& c, bool send_deauth_frame, uint16_t reason = 3U);
+  bool any_client_sleeping() const;
 
   void derive_random_bytes(uint8_t* out, size_t n, uint64_t now_us);
   void generate_gtk(uint64_t now_us);
   void send_beacon(uint64_t now_us);
+  void flush_dtim_mcast();
+  bool send_or_queue_group(const uint8_t dst[6], const uint8_t src[6],
+                           uint16_t ethertype, const uint8_t* payload,
+                           size_t payload_len);
   void send_probe_resp(const uint8_t dst_mac[6], uint64_t now_us);
   size_t build_beacon_or_probe_body(uint8_t* out, size_t cap, uint8_t subtype,
                                     const uint8_t dst_mac[6], uint64_t now_us,
@@ -145,6 +153,8 @@ class WifiAp {
   void send_auth_resp(const uint8_t dst_mac[6], uint16_t status);
   void send_assoc_resp(const uint8_t dst_mac[6], bool reassoc, uint16_t aid,
                        uint16_t status);
+  void send_rate_limited_deauth(const uint8_t dst_mac[6], uint16_t reason,
+                                uint64_t now_us);
   bool send_eapol_to_client(Client& c, const uint8_t* eapol, size_t eapol_len,
                             bool encrypt);
   void send_eapol_m1(Client& c, uint64_t now_us);
@@ -194,7 +204,7 @@ class WifiAp {
   uint16_t tx_seq_ = 0U;
   uint32_t rng_counter_ = 1U;
   uint64_t now_us_ = 0ULL;
-  uint64_t last_beacon_us_ = 0ULL;
+  uint64_t next_beacon_us_ = 0ULL;
   uint64_t last_phy_poll_us_ = 0ULL;
   uint64_t last_class3_deauth_us_ = 0ULL;
   uint32_t mac_tx_submitted_ = 0U;
@@ -204,6 +214,8 @@ class WifiAp {
   Client clients_[kMaxClients]{};
   mucore::SpscRing<EthSlot, kEthRxQueueDepth> eth_rx_{};
   PsFrame ps_q_[kPsQueueDepth]{};
+  EthSlot mcast_q_[kMcastQueueDepth]{};
+  size_t mcast_q_count_ = 0U;
   ApStats stats_{};
 
   uint8_t rx_mpdu_buf_[mucore::hal::WifiMac::max_mpdu_bytes]{};

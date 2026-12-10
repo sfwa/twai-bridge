@@ -14,15 +14,15 @@ Bare-metal DroneCAN / Wi-Fi / USB WebSerial bridge for ESP32-C3 (`thiemar/mucore
 
 - **Bare-metal ESP32-C3 (RV32IMC) firmware (`firmware/`):**
   - Built on [`thiemar/mucore`](https://github.com/thiemar/mucore) (`feat/esp32c3-hal-and-wifi`) + `lwIP 2.2.0` (`NO_SYS=1`) + `sfwa-dronecan` C11 core — zero FreeRTOS, zero heap outside lwIP's fixed static pools.
-  - **Zero-heap WPA2-PSK CCMP SoftAP** (`firmware/src/wifi_ap.cpp`) running directly on `mucore::hal::WifiMac` with IEEE 802.11 Power Save buffering (TIM/PS-Poll) and L2 TX retry rate fallback: default SSID `twai-bridge XXXXXX` / password `twai-xxxxxx` derived from the 48-bit eFuse MAC, live-configurable via the Web UI and persisted to SPI flash (`mucore::flash_store`).
-  - **DHCP Server & Embedded HTTP/WebSocket Server:** Serves `10.65.82.1/24`, leases client IPs in `10.65.82.128–10.65.82.192`, streams `dist/web_assets.h` zero-copy from XIP flash on `http://10.65.82.1:80/`, and exposes `/ws` + `/api/{status,config}`.
+  - **Zero-heap WPA2-PSK CCMP SoftAP** (`firmware/src/wifi_ap.cpp`) running directly on `mucore::hal::WifiMac` with IEEE 802.11 Power Save buffering (TIM/PS-Poll/DTIM) and L2 TX retry rate fallback: default SSID `twai-bridge XXXXXX` (lower 3 bytes of eFuse MAC) with a per-device random passphrase generated via hardware TRNG on first boot and revealed over USB Serial only, live-configurable via the Web UI and persisted to SPI flash (`mucore::flash_store`).
+  - **DHCP Server & Hardened HTTP/WebSocket Server:** Serves `10.65.82.1/24`, leases client IPs in `10.65.82.128–10.65.82.192`, streams `dist/web_assets.h` zero-copy from XIP flash on `http://10.65.82.1:80/`, validates `Origin` (`https://twai-bridge.e76.ch` or `http://10.65.82.1`), and exposes `/ws` + `/api/{status,config}`.
   - **DroneCAN Chapter 4.2 UDP Multicast (`239.65.82.0:57732`):** Bridges TWAI RX/TX directly to native UDP multicast tools (`pydronecan` `mcast:0`, ArduPilot, DroneCAN GUI Tool).
   - **USB WebSerial (COBS + `0x00` framing):** Uses ESP32-C3 hardware USB Serial/JTAG (`GPIO18`/`GPIO19`) with the same JSON control (`0x01`) and `0x2935` CAN envelope (`0x02`) payloads as WebSocket — enabling zero-Wi-Fi configuration and bus monitoring from [`https://twai-bridge.e76.ch`](https://twai-bridge.e76.ch).
-  - **Native DroneCAN Node & Passive TWAI Autobaud:** Broadcasts `NodeStatus`, responds to `GetNodeInfo`, supports runtime-selectable `allocator` / `static` / `dynamic` Node ID allocation, and supports `auto` listen-only TWAI autobaud (`1M / 500k / 250k / 125k`) whenever not running as node ID allocator.
+  - **Native DroneCAN Node & Passive TWAI Autobaud:** Broadcasts `NodeStatus`, responds to `GetNodeInfo`, defaults safely to `static` mode (`#127`) with runtime-selectable `allocator` / `static` / `dynamic` Node ID allocation, and supports `auto` listen-only TWAI autobaud (`1M / 500k / 250k / 125k`) whenever not running as node ID allocator.
   - **Configurable Board Pinout (`firmware/include/board_config.hpp`):** Defaults to Seeed Studio XIAO ESP32-C3 + 3.3 V CAN transceiver (`SN65HVD234D` or `TJA1051T/3`; `TX=GPIO6`, `RX=GPIO7`, `SILENT/RS=GPIO5`), overridable via CMake flags or a custom board header.
-- **Zero-import `sfwa-dronecan` WebAssembly Web GUI (`dist/index.html.gz`, ~110 KiB):**
-  - Bundles all 147 standard DroneCAN DSDL types in DCSB v4 format with SFWA branding (`#FF8000` Signal Orange, `#242620` Charcoal, automatic OS light/dark mode).
-  - Bus Monitor & Packet Dissector, Node Inspector & Parameter Editor, Bridge Config (with `localStorage` persistence + JSON export/import), Log Messages, Remote Firmware Update, Traffic Injector, IndexedDB Capture & Replay, and Multi-Chart Real-Time Plotter (multi-select nodes/fields, X-vs-Y mode, auto/fixed scales).
+- **Zero-import `sfwa-dronecan` WebAssembly Web GUI (`dist/index.html.gz`, ~118 KiB):**
+  - Bundles all 147 standard DroneCAN DSDL types in DCSB v4 format with hash-pinned CSP and SFWA branding (`#FF8000` Signal Orange, `#242620` Charcoal, automatic OS light/dark mode).
+  - Bus Monitor & Packet Dissector, Node Inspector & Parameter Editor, Bridge Config (with `localStorage` persistence + JSON export/import), Log Messages, Remote Firmware Update, Traffic Injector, IndexedDB Capture & Replay (default 50,000-frame rolling buffer), and Multi-Chart Real-Time Plotter (multi-select nodes/fields, X-vs-Y mode, auto/fixed scales).
   - Deployable to Cloudflare Workers Static Assets at [`https://twai-bridge.e76.ch`](https://twai-bridge.e76.ch) via [wrangler.jsonc](wrangler.jsonc).
 
 ## Flashing Release Firmware (ESP32-C3)
@@ -68,10 +68,10 @@ Typical serial port paths:
 
 ### 4. First-Boot Connection
 
-- **Via Wi-Fi SoftAP:** Connect to the SSID `twai-bridge XXXXXX` (password `twai-xxxxxx`, where `XXXXXX` / `xxxxxx` are the lower 3 bytes of the chip MAC). Your device receives a DHCP address in `10.65.82.128–10.65.82.192`.
-  - Open **`http://10.65.82.1/`** in any browser for the embedded Web GUI.
+- **Via USB-C WebSerial (retrieve initial Wi-Fi passphrase or use without Wi-Fi):** On first boot, the ESP32-C3 generates a random WPA2 passphrase (`xxxx-xxxx-xxxx`) using its hardware TRNG and stores it in flash. Open **[`https://twai-bridge.e76.ch`](https://twai-bridge.e76.ch)** in a Chromium browser, select **USB Serial Device** in the header connection menu, and click **Connect**. The **Bridge** tab reveals the generated Wi-Fi passphrase over USB (and lets you change the SSID, passphrase, or DroneCAN role directly).
+- **Via Wi-Fi SoftAP:** Connect to the SSID `twai-bridge XXXXXX` (`XXXXXX` = lower 3 bytes of the chip MAC) using the passphrase shown over USB. Your device receives a DHCP address in `10.65.82.128–10.65.82.192`.
+  - Open **`http://10.65.82.1/`** in any browser for the embedded Web GUI. (Over Wi-Fi HTTP/WebSocket, the configured Wi-Fi passphrase is never echoed back; connect over USB to view it or enter a new one to update it.)
   - Native DroneCAN UDP multicast runs concurrently on **`239.65.82.0:57732`** (compatible with `pydronecan` `mcast:0`, ArduPilot, and DroneCAN GUI Tool).
-- **Via USB-C WebSerial (no Wi-Fi required):** Open **[`https://twai-bridge.e76.ch`](https://twai-bridge.e76.ch)** in a Chromium browser, select **USB Serial Device** in the header connection menu, and click **Connect** to monitor the bus or configure the Wi-Fi AP / DroneCAN role directly over USB.
 
 ## Hardware Wiring (XIAO ESP32-C3 ↔ SN65HVD234D)
 

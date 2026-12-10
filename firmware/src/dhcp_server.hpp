@@ -12,6 +12,7 @@ class DhcpServerCore {
  public:
   static constexpr size_t kMaxLeases = 16U;
   static constexpr uint32_t kDefaultLeaseSec = 3600U;
+  static constexpr uint32_t kDeclineHoldSec = 60U;
 
   void init(const uint8_t server_ip[4], const uint8_t netmask[4],
             uint8_t pool_start_octet, uint8_t pool_end_octet);
@@ -27,6 +28,7 @@ class DhcpServerCore {
  private:
   struct Lease {
     bool used = false;
+    bool declined = false;
     uint8_t mac[6]{};
     uint8_t octet = 0U;
     uint32_t expiry_sec = 0U;
@@ -37,6 +39,7 @@ class DhcpServerCore {
   uint8_t allocate_octet(const uint8_t mac[6], uint8_t requested_octet,
                          uint32_t now_sec);
   bool assign_lease(const uint8_t mac[6], uint8_t octet, uint32_t now_sec);
+  void record_decline(uint8_t octet, uint32_t now_sec);
 
   uint8_t server_ip_[4]{10, 65, 82, 1};
   uint8_t netmask_[4]{255, 255, 255, 0};

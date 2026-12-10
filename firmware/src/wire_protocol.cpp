@@ -88,13 +88,22 @@ bool unpack_dronecan_udp(const uint8_t* pkt, size_t len,
   const uint16_t flags = load_le16(pkt + 4U);
   const bool fd = (flags & 0x0001U) != 0U;
   if (is_canfd != nullptr) *is_canfd = fd;
+  // Classic TWAI hardware cannot transmit CAN FD frames; rejecting FD-flagged
+  // envelopes prevents TAO-off FD payloads from being misinterpreted by classic
+  // DroneCAN receivers as corrupted values.
+  if (fd) return false;
 
   const size_t payload_len = len - kUdpHeaderBytes;
   if (payload_len > 8U) return false;  // Classic TWAI supports 0..8 bytes.
 
   const uint32_t raw_id = load_le32(pkt + 6U);
+  // Reject error/reserved bit 29 and out-of-range standard (11-bit) IDs.
+  if ((raw_id & (1U << 29)) != 0U) return false;
+  const bool extended = (raw_id & (1U << 31)) != 0U;
+  if (!extended && (raw_id & 0x1FFFF800U) != 0U) return false;
+
   out = mucore::hal::CanFrame{};
-  out.extended = (raw_id & (1U << 31)) != 0U;
+  out.extended = extended;
   out.remote = (raw_id & (1U << 30)) != 0U;
   out.id = raw_id & (out.extended ? 0x1FFFFFFFU : 0x7FFU);
   out.len = static_cast<uint8_t>(payload_len);

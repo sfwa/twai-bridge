@@ -465,6 +465,35 @@ table.data-table td .combo .combo-input {
 
 .combo-toggle:hover:not(:disabled) { color: var(--ink); }
 
+.plot-legend-chip {
+  flex: 0 0 auto;
+}
+
+.plot-legend-series {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.plot-legend-val {
+  display: inline-block;
+  width: 9.5ch;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.plot-rm-btn {
+  height: 18px;
+  min-width: 18px;
+  padding: 0 5px;
+  border: 0;
+  background: transparent;
+  line-height: 1;
+}
+
 .combo-menu {
   position: absolute;
   left: 0;

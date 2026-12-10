@@ -15,7 +15,7 @@ export const STORAGE_KEY = LEGACY_STORAGE_KEY;
 export const IDB_NAME = 'sfwa_twai_bridge_capture';
 export const IDB_VERSION = 1;
 export const IDB_STORE = 'chunks';
-export const DEFAULT_MAX_FRAMES = 5000;
+export const DEFAULT_MAX_FRAMES = 50000;
 export const MIN_MAX_FRAMES = 100;
 export const MAX_MAX_FRAMES = 500000;
 
@@ -291,6 +291,9 @@ export function frameToRecord(frame, baseTsUs = 0n) {
 }
 
 export function recordToFrame(rec, wasm = null) {
+  if (!rec || typeof rec !== 'object' || Array.isArray(rec)) {
+    throw new Error('Capture record must be a JSON object');
+  }
   let canId;
   let extended = rec.extended !== false;
   let canfd = Boolean(rec.canfd);
@@ -317,16 +320,22 @@ export function recordToFrame(rec, wasm = null) {
   if (!data) {
     data = hexToBytes(rec.data || '');
   }
+  const maxPayload = canfd ? 64 : 8;
+  if (data.length > maxPayload) {
+    throw new Error(`Capture frame payload length ${data.length} exceeds ${maxPayload} B (${canfd ? 'CAN FD' : 'classic CAN'})`);
+  }
   if (!udp && wasm) {
     udp = wasm.udpPack({ canId, extended, canfd, data });
   }
-  const tsUs = BigInt(Math.max(0, Math.floor(Number(rec.ts_us ?? rec.rel_us ?? 0))));
-  const relUs = BigInt(Math.max(0, Math.floor(Number(rec.rel_us ?? 0))));
+  const rawTs = Number(rec.ts_us ?? rec.rel_us ?? 0);
+  const rawRel = Number(rec.rel_us ?? 0);
+  const tsUs = BigInt(Number.isFinite(rawTs) ? Math.max(0, Math.floor(rawTs)) : 0);
+  const relUs = BigInt(Number.isFinite(rawRel) ? Math.max(0, Math.floor(rawRel)) : 0);
   return {
     timestampUs: tsUs,
     relUs,
     dir: rec.dir === 'tx' ? 'tx' : 'rx',
-    iface: Number(rec.iface) || 0,
+    iface: Number.isFinite(Number(rec.iface)) ? (Number(rec.iface) & 0x7F) : 0,
     canId,
     extended,
     canfd,
@@ -458,23 +467,35 @@ export function parseCaptureVector(text, wasm = null) {
 
   if (trimmed.startsWith('{') && !trimmed.includes('\n{')) {
     const parsed = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Unrecognized JSON capture object');
+    }
     if (Array.isArray(parsed.frames)) {
       meta = { ...parsed };
       delete meta.frames;
       records = parsed.frames;
-    } else if (parsed.can_id !== undefined) {
+    } else if (parsed.format === CAPTURE_FORMAT && parsed.can_id === undefined) {
+      // Empty NDJSON export (header-only line) is a valid 0-frame capture (WEBP-21).
+      meta = parsed;
+      records = [];
+    } else if (parsed.can_id !== undefined || parsed.udp !== undefined) {
       records = [parsed];
     } else {
       throw new Error('Unrecognized JSON capture object (missing frames array)');
     }
   } else if (trimmed.startsWith('[')) {
-    records = JSON.parse(trimmed);
+    const parsed = JSON.parse(trimmed);
+    if (!Array.isArray(parsed)) throw new Error('Expected JSON array of capture frames');
+    records = parsed;
   } else {
     const lines = trimmed.split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i].trim();
       if (!line) continue;
       const obj = JSON.parse(line);
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+        throw new Error(`Invalid capture record on line ${i + 1}`);
+      }
       if (obj.format === CAPTURE_FORMAT && obj.can_id === undefined) {
         meta = obj;
       } else if (obj.can_id !== undefined || obj.udp !== undefined) {
@@ -649,17 +670,30 @@ export class CaptureStore {
         } else {
           const batch = this._pending.splice(0, this._pending.length);
           if (batch.length > 0) {
-            const bytes = encodeFramesChunk(batch);
-            const id = await this._backend.putChunk({
-              count: batch.length,
-              byteLength: bytes.byteLength,
-              bytes,
-            });
-            if (gen !== this._generation) {
-              await this._backend.deleteChunks([id]).catch(() => {});
-              return this._persistedBytes;
+            try {
+              const bytes = encodeFramesChunk(batch);
+              const id = await this._backend.putChunk({
+                count: batch.length,
+                byteLength: bytes.byteLength,
+                bytes,
+              });
+              if (gen !== this._generation) {
+                await this._backend.deleteChunks([id]).catch(() => {});
+                return this._persistedBytes;
+              }
+              this._chunksMeta.push({ id, count: batch.length, byteLength: bytes.byteLength });
+            } catch (err) {
+              // WEBP-15: restore failed batch to pending queue rather than dropping it.
+              if (gen === this._generation) {
+                this._pending = batch.concat(this._pending);
+                if (this._pending.length > this.maxFrames) {
+                  this._pending = [];
+                  this._needsRewrite = true;
+                }
+                this._dirty = true;
+              }
+              throw err;
             }
-            this._chunksMeta.push({ id, count: batch.length, byteLength: bytes.byteLength });
           }
 
           this._recomputePersistedTotals();
@@ -752,8 +786,13 @@ export class CaptureStore {
             this._needsRewrite = true;
             this._dirty = true;
             await this.persist({ force: true });
+            // WEBP-15: remove legacy key ONLY if IndexedDB persist actually succeeded.
+            if (this._persistedFrames > 0) {
+              this._legacyStorage.removeItem(LEGACY_STORAGE_KEY);
+            }
+          } else {
+            this._legacyStorage.removeItem(LEGACY_STORAGE_KEY);
           }
-          this._legacyStorage.removeItem(LEGACY_STORAGE_KEY);
           return this.count;
         }
       } catch {

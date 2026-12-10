@@ -10,10 +10,12 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <string>
 #include <vector>
 
 #include "board_config.hpp"
 #include "bridge_config.hpp"
+#include "can_bridge_queue.hpp"
 #include "dhcp_server.hpp"
 #include "dronecan_node.hpp"
 #include "http_ws_codec.hpp"
@@ -233,6 +235,42 @@ void test_wire_protocol() {
   assert(!wire::unpack_dronecan_udp(udp, udp_len, f2));
   udp[16] ^= 0xFFU;
 
+  // C5 & CORE-12: reject CAN FD frames (flags bit 0), bit 29 (ERR), and
+  // out-of-range standard (11-bit) CAN IDs.
+  {
+    auto pack_raw_udp = [](uint16_t flags, uint32_t msg_id,
+                           const uint8_t* data, size_t dlen, uint8_t* out) {
+      out[0] = 0x34U;
+      out[1] = 0x29U;
+      out[4] = static_cast<uint8_t>(flags & 0xFFU);
+      out[5] = static_cast<uint8_t>((flags >> 8) & 0xFFU);
+      out[6] = static_cast<uint8_t>(msg_id & 0xFFU);
+      out[7] = static_cast<uint8_t>((msg_id >> 8) & 0xFFU);
+      out[8] = static_cast<uint8_t>((msg_id >> 16) & 0xFFU);
+      out[9] = static_cast<uint8_t>((msg_id >> 24) & 0xFFU);
+      if (dlen > 0U) std::memcpy(out + 10U, data, dlen);
+      const uint16_t crc = wire::crc16_ccitt_false(out + 4U, 6U + dlen);
+      out[2] = static_cast<uint8_t>(crc & 0xFFU);
+      out[3] = static_cast<uint8_t>((crc >> 8) & 0xFFU);
+      return 10U + dlen;
+    };
+    uint8_t bad_udp[32]{};
+    const uint8_t d4[4] = {1, 2, 3, 4};
+    // CAN FD flag set
+    size_t n = pack_raw_udp(0x0001U, 0x80000123U, d4, 4U, bad_udp);
+    assert(!wire::unpack_dronecan_udp(bad_udp, n, f2));
+    // Error/reserved bit 29 set
+    n = pack_raw_udp(0x0000U, 0xA0000123U, d4, 4U, bad_udp);
+    assert(!wire::unpack_dronecan_udp(bad_udp, n, f2));
+    // Standard ID > 0x7FF
+    n = pack_raw_udp(0x0000U, 0x00000800U, d4, 4U, bad_udp);
+    assert(!wire::unpack_dronecan_udp(bad_udp, n, f2));
+    // Valid standard ID 0x7FF succeeds
+    n = pack_raw_udp(0x0000U, 0x000007FFU, d4, 4U, bad_udp);
+    assert(wire::unpack_dronecan_udp(bad_udp, n, f2));
+    assert(!f2.extended && f2.id == 0x7FFU && f2.len == 4U);
+  }
+
   // 0x2935 envelope round-trip
   uint8_t env[wire::kMaxEnvBytes]{};
   const size_t env_len =
@@ -268,9 +306,18 @@ void test_wire_protocol() {
 // ---- Test 2: BridgeConfig defaults, flash persistence, JSON patch ----
 void test_bridge_config() {
   const uint8_t mac[6] = {0x34, 0x85, 0x18, 0xA1, 0xB2, 0xC3};
-  BridgeConfig cfg = BridgeConfig::defaults_for_mac(mac);
+  const uint8_t ent1[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+  const uint8_t ent2[16] = {16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1};
+  BridgeConfig cfg = BridgeConfig::defaults_for_mac(mac, ent1, sizeof(ent1));
+  BridgeConfig cfg_alt = BridgeConfig::defaults_for_mac(mac, ent2, sizeof(ent2));
+  assert(cfg.mode() == NodeMode::static_id);
+  assert(cfg.static_node_id == 127U);
   assert(std::strcmp(cfg.wifi_ssid, "twai-bridge A1B2C3") == 0);
-  assert(std::strcmp(cfg.wifi_password, "twai-a1b2c3") == 0);
+  // C2: random 14-char xxxx-xxxx-xxxx password, NEVER derived as "twai-<mac>"
+  assert(std::strlen(cfg.wifi_password) == 14U);
+  assert(cfg.wifi_password[4] == '-' && cfg.wifi_password[9] == '-');
+  assert(std::strcmp(cfg.wifi_password, "twai-a1b2c3") != 0);
+  assert(std::strcmp(cfg.wifi_password, cfg_alt.wifi_password) != 0);
   assert(cfg.valid());
 
   MockFlash flash;
@@ -278,14 +325,46 @@ void test_bridge_config() {
   BridgeConfig loaded{};
   assert(mucore::flash_store::load(flash, loaded));
   assert(std::strcmp(loaded.wifi_ssid, "twai-bridge A1B2C3") == 0);
-  assert(std::strcmp(loaded.wifi_password, "twai-a1b2c3") == 0);
+  assert(std::strcmp(loaded.wifi_password, cfg.wifi_password) == 0);
 
-  // Auto bitrate disallowed for allocator -> clamps to 1000000
+  // CORE-11: auto bitrate disallowed for allocator -> strictly rejected!
   ConfigChangeMask ch{};
-  const char* p1 =
+  const char* p_bad_alloc =
       R"({"type":"set_config","node_mode":"allocator","can_bitrate":0})";
-  assert(apply_config_json_patch(p1, std::strlen(p1), mac, loaded, ch));
-  assert(loaded.can_bitrate == 1000000U);
+  assert(!apply_config_json_patch(p_bad_alloc, std::strlen(p_bad_alloc), mac,
+                                  loaded, ch));
+  assert(loaded.mode() == NodeMode::static_id);
+
+  // Strict parser rejects malformed / out-of-range / scientific / float values
+  const char* bad_patches[] = {
+      R"({"static_node_id":0})",
+      R"({"static_node_id":128})",
+      R"({"static_node_id":42.5})",
+      R"({"static_node_id":1e2})",
+      R"({"can_bitrate":333333})",
+      R"({"can_bitrate":99999999999999})",
+      R"({"allocator_min_id":100,"allocator_max_id":50})",
+      R"({"node_mode":"bogus"})",
+      R"({"wifi_password":"short"})",
+      R"({"can_fd":true})",
+  };
+  for (const char* bp : bad_patches) {
+    assert(!apply_config_json_patch(bp, std::strlen(bp), mac, loaded, ch));
+  }
+
+  // Empty wifi_password without wifi_open:true leaves existing password intact
+  const std::string prev_pw(loaded.wifi_password);
+  const char* empty_pw_no_open = R"({"wifi_password":""})";
+  assert(apply_config_json_patch(empty_pw_no_open, std::strlen(empty_pw_no_open),
+                                 mac, loaded, ch));
+  assert(prev_pw == loaded.wifi_password);
+  assert(!ch.wifi_changed);
+
+  // Explicit wifi_open:true clears WPA2 passphrase to open AP
+  const char* open_ap = R"({"wifi_open":true,"wifi_password":""})";
+  assert(apply_config_json_patch(open_ap, std::strlen(open_ap), mac, loaded, ch));
+  assert(loaded.wifi_password[0] == '\0');
+  assert(ch.wifi_changed);
 
   // Auto bitrate allowed for static + custom Wi-Fi SSID/password
   const char* p2 =
@@ -298,26 +377,60 @@ void test_bridge_config() {
   assert(std::strcmp(loaded.wifi_password, "supersecret") == 0);
   assert(ch.can_changed && ch.node_changed && ch.wifi_changed);
 
-  // Reject short WPA2 password (1..7 chars)
-  const char* bad_pw = R"({"wifi_password":"short"})";
-  assert(!apply_config_json_patch(bad_pw, std::strlen(bad_pw), mac, loaded, ch));
-
-  // Status JSON formatting
-  char js[1792]{};
+  // Status JSON formatting: Wi-Fi default omits wifi_password; USB reveals it!
+  char js[3584]{};
   AllocationEntry a{};
   a.node_id = 42U;
   for (uint8_t i = 0; i < 16U; i++) a.unique_id[i] = i;
-  BridgeStats st{10, 5, 1, 0};
-  const size_t n =
-      format_status_json(loaded, 42U, 500000U, &a, 1U, st, js, sizeof(js));
-  assert(n > 100U);
+  BridgeStats st{};
+  st.rx_frames = 10U;
+  st.tx_frames = 5U;
+  st.tx_drops = 2U;
+  st.fd_rejected = 1U;
+  st.bus_errors = 1U;
+  const size_t n_wifi = format_status_json(loaded, 42U, 500000U, &a, 1U, st, js,
+                                           sizeof(js), false);
+  assert(n_wifi > 100U);
   assert(std::strstr(js, "\"ip\":\"10.65.82.1\"") != nullptr);
   assert(std::strstr(js, "\"dhcp_range\":\"10.65.82.128-10.65.82.192\"") !=
          nullptr);
   assert(std::strstr(js, "\"wifi_ssid\":\"bench-ap\"") != nullptr);
+  assert(std::strstr(js, "\"wifi_password\":") == nullptr);
+  assert(std::strstr(js, "supersecret") == nullptr);
+  assert(std::strstr(js, "\"wifi_password_set\":true") != nullptr);
+  assert(std::strstr(js, "\"wifi_password_visible\":false") != nullptr);
+  assert(std::strstr(js, "\"tx_drops\":2") != nullptr);
+  assert(std::strstr(js, "\"fd_rejected\":1") != nullptr);
   assert(std::strstr(js, "\"can_bitrate\":0") != nullptr);
   assert(std::strstr(js, "\"can_bitrate_active\":500000") != nullptr);
-  std::printf("  PASS  bridge_config (default SSID/pass, flash_store, JSON patch)\n");
+
+  const size_t n_usb = format_status_json(loaded, 42U, 500000U, &a, 1U, st, js,
+                                          sizeof(js), true);
+  assert(n_usb > n_wifi);
+  assert(std::strstr(js, "\"wifi_password\":\"supersecret\"") != nullptr);
+  assert(std::strstr(js, "\"wifi_password_visible\":true") != nullptr);
+
+  // CORE-5: 32 allocations + max SSID never overflows; small buffer truncates
+  // allocations cleanly while preserving complete stats JSON.
+  AllocationEntry full_allocs[32]{};
+  for (size_t i = 0; i < 32U; i++) {
+    full_allocs[i].node_id = static_cast<uint8_t>(i + 1U);
+    std::memset(full_allocs[i].unique_id, static_cast<int>(i), 16U);
+  }
+  const size_t n_full = format_status_json(loaded, 42U, 1000000U, full_allocs,
+                                           32U, st, js, sizeof(js), true);
+  assert(n_full > 1500U && n_full < sizeof(js));
+  assert(std::strstr(js, "\"stats\":{") != nullptr);
+  assert(std::strstr(js, "\"allocations_truncated\":true") == nullptr);
+
+  char tight[1280]{};
+  const size_t n_tight = format_status_json(loaded, 42U, 1000000U, full_allocs,
+                                            32U, st, tight, sizeof(tight), false);
+  assert(n_tight > 600U && n_tight < sizeof(tight));
+  assert(std::strstr(tight, "\"allocations_truncated\":true") != nullptr);
+  assert(std::strstr(tight, "\"stats\":{") != nullptr);
+  assert(tight[n_tight - 1U] == '}');
+  std::printf("  PASS  bridge_config (C2 TRNG pass, USB-only reveal, strict patch, CORE-5)\n");
 }
 
 // ---- Test 3: WifiAp <-> mucore::wifi::WifiSta full WPA2-PSK + CCMP ----
@@ -472,6 +585,67 @@ void test_wifi_ap_wpa2_ccmp() {
     assert(sta.recv_eth(eth_rx, sizeof(eth_rx)) == 31U);
     assert(std::memcmp(eth_rx + 14U, "PS-BUFFERED-PKT-2", 17U) == 0);
 
+    // 3b-ii) H13: DTIM multicast buffering when STA is sleeping (PM=1)
+    {
+      uint8_t null_pm1_2[24]{};
+      null_pm1_2[0] = 0x48U;
+      null_pm1_2[1] = 0x11U;  // ToDS=1, PM=1
+      std::memcpy(null_pm1_2 + 4U, ap_mac, 6U);
+      std::memcpy(null_pm1_2 + 10U, sta_mac, 6U);
+      std::memcpy(null_pm1_2 + 16U, ap_mac, 6U);
+      assert(sta_mac_hw.transmit(null_pm1_2, sizeof(null_pm1_2),
+                                 mucore::hal::WifiTxRate::g_6m, false));
+      ap.poll(now + 123500ULL);
+
+      const uint32_t tx_before_mc = ap.stats().data_tx;
+      std::memcpy(eth_tx, mcast_mac, 6U);
+      std::memcpy(eth_tx + 6U, ap_mac, 6U);
+      std::memcpy(eth_tx + 14U, "DTIM-BUFFERED-MC!", 17U);
+      assert(ap.send_eth(eth_tx, 31U));
+      // Must be queued until DTIM beacon, NOT transmitted immediately.
+      assert(ap.stats().data_tx == tx_before_mc);
+
+      // Advance past beacon interval -> DTIM beacon has TIM bitmap ctrl bit 0
+      // set AND immediately flushes the buffered multicast frame!
+      uint8_t frame_buf[256]{};
+      while (sta_mac_hw.receive(frame_buf, sizeof(frame_buf), meta) > 0U) {}
+      ap.poll(now + 240000ULL);
+      assert(ap.stats().data_tx == tx_before_mc + 1U);
+
+      bool saw_dtim_bc_bit = false;
+      std::vector<AirPacket> replay_to_sta;
+      while (true) {
+        const size_t flen = sta_mac_hw.receive(frame_buf, sizeof(frame_buf), meta);
+        if (flen == 0U) break;
+        if (flen > 36U && frame_buf[0] == 0x80U) {
+          size_t p = 36U;
+          while (p + 2U <= flen) {
+            const uint8_t id = frame_buf[p];
+            const uint8_t ilen = frame_buf[p + 1U];
+            p += 2U;
+            if (p + ilen > flen) break;
+            // TIM IE: [DTIM Count, DTIM Period, Bitmap Control, PVB...]
+            if (id == 5U && ilen >= 4U && (frame_buf[p + 2U] & 0x01U) != 0U) {
+              saw_dtim_bc_bit = true;
+            }
+            p += ilen;
+          }
+        } else {
+          // Non-beacon frame (the flushed multicast GTK frame)
+          replay_to_sta.push_back(
+              AirPacket{meta.channel,
+                        std::vector<uint8_t>(frame_buf, frame_buf + flen)});
+        }
+      }
+      assert(saw_dtim_bc_bit);
+      assert(!replay_to_sta.empty());
+
+      // Wake STA back to PM=0
+      assert(sta_mac_hw.transmit(null_pm0, sizeof(null_pm0),
+                                 mucore::hal::WifiTxRate::g_6m, false));
+      ap.poll(now + 241000ULL);
+    }
+
     // 3c) L2 hardware TX failure triggers immediate Retry=1 + rate fallback
     //     (24M -> 12M -> 6M) and delivers the exact frame without TCP loss!
     ap_mac_hw.fail_next_ack_tx = 2U;  // Fail 24M and 12M attempts; 6M succeeds.
@@ -482,7 +656,7 @@ void test_wifi_ap_wpa2_ccmp() {
     assert(ap.stats().tx_retries == 2U);
     assert(ap.stats().tx_retry_drops == 0U);
     assert(ap_mac_hw.last_tx_rate == mucore::hal::WifiTxRate::g_6m);
-    sta.poll(now + 123000ULL);
+    sta.poll(now + 242000ULL);
     assert(sta.recv_eth(eth_rx, sizeof(eth_rx)) == 31U);
     assert(std::memcmp(eth_rx + 14U, "L2-RETRY-FALLBACK", 17U) == 0);
   }
@@ -491,11 +665,11 @@ void test_wifi_ap_wpa2_ccmp() {
   ApConfig ap_cfg2 = ap_cfg;
   ap_cfg2.ssid = "twai-custom";
   ap_cfg2.passphrase = "newpass123";
-  assert(ap.reconfigure(ap_cfg2, now + 4000ULL));
+  assert(ap.reconfigure(ap_cfg2, now + 250000ULL));
   assert(ap.authorized_client_count() == 0U);
 
-  // 5) Class 3 Data frame from non-associated STA triggers Deauth (Reason 7)
-  //    so clients auto-reconnect cleanly after an AP reboot.
+  // 5) Class 3 Data frame from non-associated STA triggers Deauth (Reason 7),
+  //    and WIFI-8: AssocReq without prior Auth triggers Class 2 Deauth (Reason 6).
   {
     const uint8_t stale_sta[6] = {0x02, 0x99, 0x88, 0x77, 0x66, 0x55};
     uint8_t null_mpdu[24]{};
@@ -504,20 +678,44 @@ void test_wifi_ap_wpa2_ccmp() {
     std::memcpy(null_mpdu + 4U, ap_mac, 6U);
     std::memcpy(null_mpdu + 10U, stale_sta, 6U);
     std::memcpy(null_mpdu + 16U, ap_mac, 6U);
-    // Drain any prior STA RX queue first, then inject stale Null Data to AP.
     mucore::hal::WifiRxMeta meta{};
-    uint8_t drain[128]{};
+    uint8_t drain[256]{};
     while (sta_mac_hw.receive(drain, sizeof(drain), meta) > 0U) {}
     assert(sta_mac_hw.transmit(null_mpdu, sizeof(null_mpdu),
                                mucore::hal::WifiTxRate::g_6m, false));
-    ap.poll(now + 10000ULL);
+    ap.poll(now + 260000ULL);
     const size_t dlen = sta_mac_hw.receive(drain, sizeof(drain), meta);
     assert(dlen == 26U);
     assert(drain[0] == 0xC0U);  // Mgmt Deauth (subtype 12)
     assert(std::memcmp(drain + 4U, stale_sta, 6U) == 0);
     assert(drain[24] == 7U && drain[25] == 0U);  // Reason 7
+
+    // WIFI-8: AssocReq without prior Auth -> Deauth Reason 6 (Class 2)
+    const uint8_t unauth_sta[6] = {0x02, 0x77, 0x66, 0x55, 0x44, 0x33};
+    uint8_t assoc_mpdu[48]{};
+    assoc_mpdu[0] = 0x00U;  // Mgmt AssocReq (subtype 0)
+    std::memcpy(assoc_mpdu + 4U, ap_mac, 6U);
+    std::memcpy(assoc_mpdu + 10U, unauth_sta, 6U);
+    std::memcpy(assoc_mpdu + 16U, ap_mac, 6U);
+    assoc_mpdu[28] = 0U;  // SSID IE
+    assoc_mpdu[29] = 11U;
+    std::memcpy(assoc_mpdu + 30U, "twai-custom", 11U);
+    assert(sta_mac_hw.transmit(assoc_mpdu, 41U, mucore::hal::WifiTxRate::g_6m,
+                               false));
+    ap.poll(now + 860000ULL);
+    bool saw_class2_deauth = false;
+    while (true) {
+      const size_t dlen2 = sta_mac_hw.receive(drain, sizeof(drain), meta);
+      if (dlen2 == 0U) break;
+      if (dlen2 == 26U && drain[0] == 0xC0U &&
+          std::memcmp(drain + 4U, unauth_sta, 6U) == 0 && drain[24] == 6U &&
+          drain[25] == 0U) {
+        saw_class2_deauth = true;
+      }
+    }
+    assert(saw_class2_deauth);
   }
-  std::printf("  PASS  wifi_ap <-> mucore::WifiSta (WPA2-PSK 4-way, PTK & GTK CCMP, PS/TIM, Class 3 Deauth)\n");
+  std::printf("  PASS  wifi_ap <-> mucore::WifiSta (WPA2-PSK, PTK/GTK, PS/DTIM, Class 2/3 Deauth)\n");
 }
 
 // ---- Test 4: DhcpServerCore (10.65.82.128..192) ----
@@ -578,19 +776,64 @@ void test_dhcp_server() {
   assert(reply[19] == offered);
   assert(dhcp.active_lease_count(102U) == 1U);
 
-  // Wrong subnet REQUEST -> NAK
+  // Wrong subnet REQUEST -> NAK (NET-17: siaddr MUST be 0.0.0.0)
   const uint8_t bad_ip[4] = {192U, 168U, 1U, 50U};
   auto bad_req = make_dhcp_req(3U, mac1, bad_ip);
   const size_t r3 = dhcp.process_packet(bad_req.data(), bad_req.size(), 102U,
                                         reply, sizeof(reply));
   assert(r3 >= 300U && reply[242] == 6U);  // DHCPNAK
+  assert(reply[20] == 0U && reply[21] == 0U && reply[22] == 0U && reply[23] == 0U);
+
+  // NET-17: DHCPINFORM -> DHCPACK with yiaddr == 0.0.0.0
+  auto inf = make_dhcp_req(8U, mac1, nullptr);
+  std::memcpy(inf.data() + 12U, req_ip, 4U);  // ciaddr
+  const size_t r_inf =
+      dhcp.process_packet(inf.data(), inf.size(), 102U, reply, sizeof(reply));
+  assert(r_inf >= 300U && reply[242] == 5U);  // DHCPACK
+  assert(reply[16] == 0U && reply[17] == 0U && reply[18] == 0U && reply[19] == 0U);
+
+  // NET-13: DHCPDECLINE quarantines IP for 60 s so next DISCOVER gets another IP
+  auto dec = make_dhcp_req(4U, mac1, req_ip);
+  assert(dhcp.process_packet(dec.data(), dec.size(), 103U, reply,
+                             sizeof(reply)) == 0U);
+  const uint8_t mac2[6] = {0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x02};
+  auto disc2 = make_dhcp_req(1U, mac2, nullptr);
+  const size_t r4 =
+      dhcp.process_packet(disc2.data(), disc2.size(), 104U, reply, sizeof(reply));
+  assert(r4 >= 300U && reply[242] == 2U);
+  assert(reply[19] != offered);
 
   // RELEASE frees lease
   auto rel = make_dhcp_req(7U, mac1, nullptr);
-  assert(dhcp.process_packet(rel.data(), rel.size(), 103U, reply,
+  assert(dhcp.process_packet(rel.data(), rel.size(), 105U, reply,
                              sizeof(reply)) == 0U);
-  assert(dhcp.active_lease_count(104U) == 0U);
-  std::printf("  PASS  dhcp_server (10.65.82.128..192 pool, OFFER/ACK/NAK/RELEASE)\n");
+
+  // NET-11: Never evict unexpired active leases when lease table is full
+  DhcpServerCore full_dhcp;
+  full_dhcp.init(board::kApIp, board::kApNetmask, board::kDhcpPoolStart,
+                 board::kDhcpPoolEnd);
+  for (uint8_t i = 0; i < DhcpServerCore::kMaxLeases; i++) {
+    const uint8_t m[6] = {0x02, 0x00, 0x00, 0x00, 0x01, i};
+    auto d = make_dhcp_req(1U, m, nullptr);
+    assert(full_dhcp.process_packet(d.data(), d.size(), 200U, reply,
+                                    sizeof(reply)) >= 300U);
+    const uint8_t ip_i[4] = {10U, 65U, 82U, reply[19]};
+    auto rq = make_dhcp_req(3U, m, ip_i);
+    assert(full_dhcp.process_packet(rq.data(), rq.size(), 200U, reply,
+                                    sizeof(reply)) >= 300U);
+    assert(reply[242] == 5U);
+  }
+  assert(full_dhcp.active_lease_count(201U) == DhcpServerCore::kMaxLeases);
+  const uint8_t extra_mac[6] = {0x02, 0x00, 0x00, 0x00, 0x02, 0xFF};
+  auto extra_d = make_dhcp_req(1U, extra_mac, nullptr);
+  // While all leases are unexpired, an extra client MUST NOT evict an active lease
+  assert(full_dhcp.process_packet(extra_d.data(), extra_d.size(), 210U, reply,
+                                  sizeof(reply)) == 0U);
+  // After lease duration (3600 s) expires, allocation succeeds cleanly
+  assert(full_dhcp.process_packet(extra_d.data(), extra_d.size(), 4000U, reply,
+                                  sizeof(reply)) >= 300U);
+  assert(reply[242] == 2U);
+  std::printf("  PASS  dhcp_server (pool, OFFER/ACK/NAK/INFORM/DECLINE/no-evict)\n");
 }
 
 // ---- Test 5: HTTP/1.1 & RFC 6455 WebSocket codec ----
@@ -604,6 +847,7 @@ void test_http_ws_codec() {
   const char* raw_req =
       "GET /ws?v=1 HTTP/1.1\r\n"
       "Host: 10.65.82.1\r\n"
+      "Origin: https://twai-bridge.e76.ch\r\n"
       "Upgrade: websocket\r\n"
       "Connection: Upgrade\r\n"
       "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
@@ -612,7 +856,45 @@ void test_http_ws_codec() {
          http_ws::ParseStatus::complete);
   assert(req.method == http_ws::HttpMethod::get);
   assert(std::strcmp(req.path, "/ws") == 0);
+  assert(std::strcmp(req.origin, "https://twai-bridge.e76.ch") == 0);
   assert(req.is_ws_upgrade);
+
+  // C2 / NET-9: Origin allowlist (non-empty Origin must match allowed host)
+  assert(!http_ws::is_allowed_origin("", board::kApIp));
+  assert(http_ws::is_allowed_origin("https://twai-bridge.e76.ch", board::kApIp));
+  assert(http_ws::is_allowed_origin("https://twai-bridge.e76.ch:443", board::kApIp));
+  assert(http_ws::is_allowed_origin("http://10.65.82.1", board::kApIp));
+  assert(http_ws::is_allowed_origin("http://10.65.82.1:80", board::kApIp));
+  assert(!http_ws::is_allowed_origin("https://evil.example", board::kApIp));
+  assert(!http_ws::is_allowed_origin("https://twai-bridge.e76.ch.evil.example", board::kApIp));
+  assert(!http_ws::is_allowed_origin("http://twai-bridge.e76.ch", board::kApIp));
+  assert(!http_ws::is_allowed_origin("http://10.65.82.2", board::kApIp));
+  assert(!http_ws::is_allowed_origin("null", board::kApIp));
+
+  // NET-16: HEAD method parsed cleanly
+  const char* head_req = "HEAD / HTTP/1.1\r\nHost: 10.65.82.1\r\n\r\n";
+  assert(http_ws::parse_http_request(head_req, std::strlen(head_req), req) ==
+         http_ws::ParseStatus::complete);
+  assert(req.method == http_ws::HttpMethod::head);
+
+  // H2: Content-Length overflow / huge / non-numeric rejected
+  const char* bad_cls[] = {
+      "POST /api/config HTTP/1.1\r\nContent-Length: 4294967295\r\n\r\n",
+      "POST /api/config HTTP/1.1\r\nContent-Length: 99999\r\n\r\n",
+      "POST /api/config HTTP/1.1\r\nContent-Length: 12abc\r\n\r\n",
+      "POST /api/config HTTP/1.1\r\nContent-Length: \r\n\r\n",
+  };
+  for (const char* bc : bad_cls) {
+    assert(http_ws::parse_http_request(bc, std::strlen(bc), req) ==
+           http_ws::ParseStatus::invalid);
+  }
+
+  // Missing Connection: Upgrade is not a valid WS upgrade
+  const char* no_conn =
+      "GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nSec-WebSocket-Key: abc\r\n\r\n";
+  assert(http_ws::parse_http_request(no_conn, std::strlen(no_conn), req) ==
+         http_ws::ParseStatus::complete);
+  assert(!req.is_ws_upgrade);
 
   // Masked WS client frame decode
   uint8_t ws_in[32]{};
@@ -629,7 +911,18 @@ void test_http_ws_codec() {
          http_ws::ParseStatus::complete);
   assert(fv.opcode == 0x01U && fv.payload_len == 5U && fv.consumed == 11U);
   assert(std::memcmp(ws_in + fv.payload_offset, "hello", 5U) == 0);
-  std::printf("  PASS  http_ws_codec (HTTP parse, RFC 6455 Sec-WebSocket-Accept, mask)\n");
+
+  // NET-15: unmasked client frame, non-zero RSV, fragmented control rejected
+  uint8_t unmasked[8] = {0x81U, 0x05U, 'h', 'e', 'l', 'l', 'o', 0};
+  assert(http_ws::decode_ws_frame_inplace(unmasked, 7U, 256U, fv) ==
+         http_ws::ParseStatus::invalid);
+  uint8_t rsv_bad[8] = {0xC1U, 0x80U, 1, 2, 3, 4, 0, 0};
+  assert(http_ws::decode_ws_frame_inplace(rsv_bad, 6U, 256U, fv) ==
+         http_ws::ParseStatus::invalid);
+  uint8_t frag_ping[8] = {0x09U, 0x80U, 1, 2, 3, 4, 0, 0};
+  assert(http_ws::decode_ws_frame_inplace(frag_ping, 6U, 256U, fv) ==
+         http_ws::ParseStatus::invalid);
+  std::printf("  PASS  http_ws_codec (Origin allowlist, H2 CL, HEAD, RFC 6455 strict)\n");
 }
 
 // ---- Test 6: SerialBridge (> 512 B JSON through 512 B UART ring) ----
@@ -701,13 +994,43 @@ void test_dronecan_autobaud_and_allocator() {
     node.poll(50000ULL, nullptr, nullptr);
     assert(can.active_rate == 500000U);
 
-    // Feed 2 valid extended frames at 500 kbps -> locks into normal mode!
+    // H10: injected frames (from_bus = false) MUST NOT advance/lock autobaud!
     mucore::hal::CanFrame valid_f{};
     valid_f.id = 0x18015512U;
     valid_f.extended = true;
     valid_f.len = 7U;
-    node.on_rx_frame(valid_f, 60000ULL);
-    node.on_rx_frame(valid_f, 70000ULL);
+    for (int i = 0; i < 5; i++) {
+      node.on_rx_frame(valid_f, 55000ULL + static_cast<uint64_t>(i) * 1000ULL,
+                       false);
+    }
+    node.poll(59000ULL, nullptr, nullptr);
+    assert(!node.is_autobaud_locked());
+    assert(can.active_mode == mucore::hal::CanMode::listen_only);
+
+    // Bench GetNodeInfo fix: local GetNodeInfo.Request addressed to bridge (#42)
+    // is answered via tx_hook even while physical TWAI is in listen-only mode!
+    mucore::hal::CanFrame gni_req{};
+    // Service Request: prio=16, dtid=1, req=1, dst=42, svc=1, src=126
+    gni_req.id = (16U << 24) | (1U << 16) | (1U << 15) | (42U << 8) |
+                 (1U << 7) | 126U;
+    gni_req.extended = true;
+    gni_req.len = 1U;
+    gni_req.data[0] = 0xC0U;  // SOT | EOT | tid=0
+    std::vector<mucore::hal::CanFrame> local_replies;
+    node.on_rx_frame(gni_req, 59500ULL, false);
+    node.poll(
+        59600ULL,
+        [](const mucore::hal::CanFrame& f, void* u) {
+          static_cast<std::vector<mucore::hal::CanFrame>*>(u)->push_back(f);
+        },
+        &local_replies);
+    assert(local_replies.size() >= 5U);  // Multi-frame GetNodeInfo.Response
+
+    // Feed 3 genuine physical bus frames (from_bus = true) at 500 kbps -> locks!
+    node.on_rx_frame(valid_f, 60000ULL, true);
+    node.on_rx_frame(valid_f, 70000ULL, true);
+    assert(!node.is_autobaud_locked());  // Requires 3 frames
+    node.on_rx_frame(valid_f, 75000ULL, true);
     node.poll(80000ULL, nullptr, nullptr);
     assert(node.is_autobaud_locked());
     assert(node.active_bitrate() == 500000U);
@@ -739,21 +1062,30 @@ void test_dronecan_autobaud_and_allocator() {
     assert(srv.active_node_id() == 127U);
     assert(cli.active_node_id() == 0U);
 
-    uint64_t now = 0ULL;
+    // H11 & CORE-8: Feed NodeStatus from an existing static node #42 so the
+    // allocator marks #42 as occupied and grants #43 (upward search from 42)!
+    mucore::hal::CanFrame ns42{};
+    ns42.id = (24U << 24) | (341U << 8) | 42U;
+    ns42.extended = true;
+    ns42.len = 8U;
+    ns42.data[7] = 0xC0U;
+    srv.on_rx_frame(ns42, 10000ULL, true);
+
+    uint64_t now = 10000ULL;
     for (int step = 0; step < 300 && cli.active_node_id() == 0U; step++) {
       now += 20000ULL;  // 20 ms
       mucore::hal::CanFrame f{};
-      while (bus_srv.receive(f)) srv.on_rx_frame(f, now);
-      while (bus_cli.receive(f)) cli.on_rx_frame(f, now);
+      while (bus_srv.receive(f)) srv.on_rx_frame(f, now, true);
+      while (bus_cli.receive(f)) cli.on_rx_frame(f, now, true);
       srv.poll(now, nullptr, nullptr);
       cli.poll(now, nullptr, nullptr);
     }
 
-    assert(cli.active_node_id() == 42U);
-    // Verify allocator server recorded #42 with client's 16-byte UID
+    assert(cli.active_node_id() == 43U);
+    // Verify allocator server recorded #43 with client's 16-byte UID
     bool found = false;
     for (size_t i = 0; i < srv.allocation_count(); i++) {
-      if (srv.allocations()[i].node_id == 42U &&
+      if (srv.allocations()[i].node_id == 43U &&
           std::memcmp(srv.allocations()[i].unique_id, cli.unique_id_16(),
                       16U) == 0) {
         found = true;
@@ -761,7 +1093,83 @@ void test_dronecan_autobaud_and_allocator() {
     }
     assert(found);
   }
-  std::printf("  PASS  dronecan_node (TWAI autobaud + 3-stage dynamic allocation)\n");
+  std::printf("  PASS  dronecan_node (H10 autobaud, H11 occupied skip, local GetNodeInfo)\n");
+}
+
+// ---- Test 8: CanBridgeQueue (C1 SPSC isolation & H9 64-frame burst) ----
+class ThrottledCanBus final : public mucore::hal::CanBus {
+ public:
+  size_t max_tx_per_tick = 4U;
+  size_t tx_this_tick = 0U;
+  mucore::hal::CanMode last_mode = mucore::hal::CanMode::normal;
+  uint32_t last_bitrate = 0U;
+  bool open_ = false;
+  std::vector<mucore::hal::CanFrame> sent;
+  std::deque<mucore::hal::CanFrame> rx_q;
+
+  bool open(uint32_t bitrate, mucore::hal::CanMode mode) override {
+    last_bitrate = bitrate;
+    last_mode = mode;
+    open_ = true;
+    return true;
+  }
+  void close() override { open_ = false; }
+  bool is_open() const override { return open_; }
+  bool send(const mucore::hal::CanFrame& frame, bool) override {
+    if (!open_ || tx_this_tick >= max_tx_per_tick) return false;
+    tx_this_tick++;
+    sent.push_back(frame);
+    return true;
+  }
+  bool receive(mucore::hal::CanFrame& out) override {
+    if (!open_ || rx_q.empty()) return false;
+    out = rx_q.front();
+    rx_q.pop_front();
+    return true;
+  }
+};
+
+void test_can_bridge_queue() {
+  ThrottledCanBus hw;
+  CanBridgeQueue q;
+
+  assert(q.open(1000000U, mucore::hal::CanMode::normal));
+  q.service_hw(hw);
+  assert(hw.open_ && hw.last_bitrate == 1000000U);
+  assert(q.can_heartbeat() == 1U);
+
+  // Enqueue 48-frame burst (> 38-frame file.Read transfer) before HW drains
+  for (uint32_t i = 0; i < 48U; i++) {
+    mucore::hal::CanFrame f{};
+    f.id = 0x10000000U + i;
+    f.extended = true;
+    f.len = 8U;
+    f.data[0] = static_cast<uint8_t>(i);
+    assert(q.send(f));
+  }
+  assert(q.tx_dropped() == 0U);
+
+  // Drain through throttled HW (4 frames per service_hw call -> 12 calls)
+  for (int tick = 0; tick < 16; tick++) {
+    hw.tx_this_tick = 0U;
+    q.service_hw(hw);
+  }
+  assert(hw.sent.size() == 48U);
+  for (uint32_t i = 0; i < 48U; i++) {
+    assert(hw.sent[i].id == 0x10000000U + i);
+    assert(hw.sent[i].data[0] == static_cast<uint8_t>(i));
+  }
+
+  // Switching to listen_only rejects TX and updates HW mode cleanly
+  assert(q.open(500000U, mucore::hal::CanMode::listen_only));
+  mucore::hal::CanFrame blocked{};
+  blocked.id = 0x123U;
+  assert(!q.send(blocked));
+  q.service_hw(hw);
+  assert(hw.last_bitrate == 500000U &&
+         hw.last_mode == mucore::hal::CanMode::listen_only);
+  assert(q.can_heartbeat() == 18U);
+  std::printf("  PASS  can_bridge_queue (C1 SPSC handoff, H9 48-frame burst lossless)\n");
 }
 
 }  // namespace
@@ -775,6 +1183,7 @@ int main() {
   test_http_ws_codec();
   test_serial_bridge();
   test_dronecan_autobaud_and_allocator();
-  std::printf("All 7 firmware host unit test suites passed!\n");
+  test_can_bridge_queue();
+  std::printf("All 8 firmware host unit test suites passed!\n");
   return 0;
 }

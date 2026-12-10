@@ -6,8 +6,8 @@ This document defines the Wi-Fi SoftAP, DHCP, HTTP/WebSocket, WebSerial (USB Ser
 
 - **Wi-Fi SoftAP (WPA2-PSK CCMP, zero-heap over `mucore::hal::WifiMac`)**:
   - Default SSID: `twai-bridge XXXXXX` where `XXXXXX` is the lower 24 bits (6 uppercase hex characters) of the factory 48-bit eFuse MAC address.
-  - Default Passphrase: `twai-xxxxxx` (11 characters, matching WPA2-PSK 8–63 char requirement).
-  - Configurable at runtime via the Web UI **Bridge** tab (`wifi_ssid`, `wifi_password`) and persisted to SPI flash (`mucore::flash_store`).
+  - Default Passphrase: randomly generated on first boot via hardware TRNG (`xxxx-xxxx-xxxx`, 60 bits of entropy from a 32-character unambiguous alphabet) and persisted to SPI flash (`mucore::flash_store`). Revealed exclusively in `status` responses over physical USB Serial (`wifi_password_visible: true`), and omitted over Wi-Fi HTTP/WebSocket (`wifi_password_visible: false`).
+  - Configurable at runtime via the Web UI **Bridge** tab (`wifi_ssid`, `wifi_password`, explicit `wifi_open: true` required to clear WPA2 protection) and persisted to SPI flash.
 - **IPv4 Subnet & DHCP Server**:
   - Bridge AP / HTTP / WebSocket IP: **`10.65.82.1/24`** (TCP port `80`).
   - DHCP server (UDP port `67`) leases unicast client addresses in **`10.65.82.128` – `10.65.82.192`** (netmask `255.255.255.0`, gateway `10.65.82.1`, lease time 3600 s).
@@ -25,11 +25,12 @@ This document defines the Wi-Fi SoftAP, DHCP, HTTP/WebSocket, WebSerial (USB Ser
 
 ### 2.1 Static Pre-Compressed Asset Serving (`http://10.65.82.1:80/`)
 
-- `GET /` and `GET /index.html` stream `twai_web_index_html_gz[]` zero-copy directly from ESP32-C3 XIP flash (`dist/web_assets.h`):
+- `GET /`, `HEAD /`, `GET /index.html`, and `HEAD /index.html` stream `twai_web_index_html_gz[]` zero-copy directly from ESP32-C3 XIP flash (`dist/web_assets.h`):
   - `Content-Type: text/html; charset=utf-8`
   - `Content-Encoding: gzip`
   - `ETag: "<sha256-16>"` (supports `If-None-Match` → `304 Not Modified`)
-  - `Cache-Control: public, max-age=3600`
+  - `Cache-Control: no-cache`
+- Requests to `/ws`, `/api/status`, and `/api/config` enforce an `Origin` allowlist accepting only `https://twai-bridge.e76.ch` (optional `:443`) and `http://10.65.82.1` (optional `:80`). Disallowed origins receive `403 Forbidden`, and CORS headers reflect only the validated origin (`Vary: Origin`, never `*`).
 - The same static bundle is also deployable to **`https://twai-bridge.e76.ch`** via `wrangler.jsonc` (`dist/site/index.html`) for direct **WebSerial** connection without Wi-Fi.
 
 ### 2.2 WebSocket CAN/UDP Stream (`ws://10.65.82.1/ws`)
@@ -69,11 +70,12 @@ COBS_ENCODE( [frame_type (1 B)] || [payload (N B)] ) || 0x00
     "udp_mcast": "239.65.82.0:57732",
     "transport": "wifi-ap+usb-serial",
     "wifi_ssid": "twai-bridge A1B2C3",
-    "wifi_password": "twai-a1b2c3",
+    "wifi_password_set": true,
+    "wifi_password_visible": false,
     "can_bitrate": 1000000,
     "can_bitrate_active": 1000000,
     "can_fd": false,
-    "node_mode": "allocator",
+    "node_mode": "static",
     "node_id": 127,
     "static_node_id": 127,
     "preferred_node_id": 0,
@@ -85,16 +87,20 @@ COBS_ENCODE( [frame_type (1 B)] || [payload (N B)] ) || 0x00
     "stats": {
       "rx_frames": 0,
       "tx_frames": 0,
+      "tx_drops": 0,
+      "fd_rejected": 0,
       "bus_errors": 0,
       "rx_drops": 0
     }
   }
   ```
+  *(Over USB Serial, `wifi_password_visible` is `true` and `"wifi_password"` is included.)*
 - **Browser → Bridge (`set_config`)**:
-  - `node_mode`: `"allocator"` | `"static"` | `"dynamic"`
-  - `can_bitrate`: `1000000` | `500000` | `250000` | `125000` | `0` (`auto` listen-only autobaud — allowed only when `node_mode != "allocator"`)
-  - `wifi_ssid`: 1–32 ASCII characters (empty keeps/restores default `twai-bridge XXXXXX`)
-  - `wifi_password`: 8–63 characters for WPA2-PSK, or empty for open AP
+  - `node_mode`: `"allocator"` | `"static"` | `"dynamic"` (default `"static"`)
+  - `can_bitrate`: `1000000` | `500000` | `250000` | `125000` | `0` (`auto` listen-only autobaud — rejected when `node_mode == "allocator"`)
+  - `wifi_ssid`: 1–32 UTF-8 bytes (empty restores default `twai-bridge XXXXXX`)
+  - `wifi_password`: 8–63 UTF-8 bytes for WPA2-PSK; empty string leaves the current password unchanged unless `"wifi_open": true` is explicitly included
+  - Invalid patches are strictly rejected with HTTP `400 Bad Request` or a WebSocket/Serial `{"type":"error","error":"..."}` frame without modifying bridge state.
 
 ## 3. Capture Vector Format (`twai-bridge-capture-v1`)
 
