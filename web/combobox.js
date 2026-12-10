@@ -1,6 +1,6 @@
-/* Reusable searchable combobox widgets (single-select & multi-select with
- * checkboxes + shift-click range selection) plus DSDL numeric field-path
- * enumeration for the Plotter.
+/* Reusable searchable combobox & unified select widgets (single-select,
+ * select-only dropdowns, and multi-select with checkboxes + shift-click range
+ * selection) plus DSDL numeric field-path enumeration for the Plotter.
  */
 
 export function listNumericFieldPaths(wasm, typeNameOrIdx, partName = 'message') {
@@ -77,28 +77,62 @@ export function computeShiftRangeSelection(visibleValues, selectedSet, anchorInd
   return next;
 }
 
-/* Single-select and multi-select searchable combobox bound to a container element.
+let _measureCtx = null;
+function measureInputTextPx(text, inputEl) {
+  if (typeof document === 'undefined') return text.length * 8;
+  if (!_measureCtx) {
+    const c = document.createElement('canvas');
+    _measureCtx = c.getContext('2d');
+  }
+  if (!_measureCtx) return text.length * 8;
+  try {
+    const cs = inputEl && typeof getComputedStyle === 'function' ? getComputedStyle(inputEl) : null;
+    const font = cs && cs.font && cs.font.trim()
+      ? cs.font
+      : '12.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
+    _measureCtx.font = font;
+  } catch {
+    _measureCtx.font = '12.5px monospace';
+  }
+  return _measureCtx.measureText(String(text || '')).width;
+}
+
+/* Single-select, select-only, and multi-select searchable combobox bound to a
+ * container element.
  *
- * Options format: [{ value: string, label: string, sublabel?: string, badge?: string, searchText?: string }]
+ * Options format:
+ *   [{ value: string, label: string, sublabel?: string, badge?: string, searchText?: string }]
  */
 export class SearchCombobox {
   constructor(container, {
     mode = 'single', // 'single' | 'multi'
-    strict = false,  // single-mode: only allow values present in options
+    strict = false,  // only allow values present in options
+    selectOnly = false, // non-editable dropdown using identical .combo styling
+    displayLabel = false, // show matching option.label in the input instead of raw value
+    autoExpand = false, // auto-size container width to full value when space permits
+    minWidth = 140,
+    mono = true,
     placeholder = '',
     ariaLabel = '',
     getOptions = () => [],
     onChange = () => {},
     formatMultiValue = null,
+    formatFullTooltip = null,
     parseMultiValue = null,
     initialValue = '',
+    initialValues = null,
   } = {}) {
     this.container = container;
-    this.mode = mode;
-    this.strict = strict;
+    this.mode = selectOnly ? 'single' : mode;
+    this.strict = selectOnly ? true : strict;
+    this.selectOnly = Boolean(selectOnly);
+    this.displayLabel = Boolean(displayLabel || selectOnly);
+    this.autoExpand = Boolean(autoExpand);
+    this.minWidth = minWidth;
     this.getOptions = getOptions;
     this.onChange = onChange;
-    this.formatMultiValue = formatMultiValue || ((vals) => Array.from(vals).join(','));
+    this.formatMultiValue = formatMultiValue || ((vals) => Array.from(vals).join(', '));
+    this.formatFullTooltip = formatFullTooltip;
     this.parseMultiValue = parseMultiValue;
 
     this.value = String(initialValue ?? '');
@@ -112,15 +146,19 @@ export class SearchCombobox {
     this._disabled = false;
 
     this.container.classList.add('combo');
+    if (this.selectOnly) this.container.classList.add('combo-select');
+    if (this.autoExpand) this.container.classList.add('combo-auto');
     this.container.innerHTML = '';
 
     this.input = document.createElement('input');
     this.input.type = 'text';
-    this.input.className = 'combo-input mono';
+    this.input.className = `combo-input${mono ? ' mono' : ''}${this.selectOnly ? ' combo-select-input' : ''}`;
     this.input.placeholder = placeholder;
     if (ariaLabel) this.input.setAttribute('aria-label', ariaLabel);
     this.input.autocomplete = 'off';
-    this.input.value = this.value;
+    if (this.selectOnly) {
+      this.input.readOnly = true;
+    }
 
     this.chevron = document.createElement('button');
     this.chevron.type = 'button';
@@ -130,36 +168,115 @@ export class SearchCombobox {
     this.chevron.textContent = '▾';
 
     this.menu = document.createElement('div');
-    this.menu.className = 'combo-menu';
+    this.menu.className = `combo-menu${this.selectOnly ? ' combo-menu-compact' : ''}`;
     this.menu.style.display = 'none';
 
     this.container.append(this.input, this.chevron, this.menu);
+
+    if (this.mode === 'multi' && Array.isArray(initialValues)) {
+      this.setSelectedValues(initialValues, { silent: true });
+    } else {
+      this._syncInputDisplay();
+    }
     this._bindEvents();
   }
 
+  _labelForValue(val) {
+    const str = String(val ?? '');
+    if (!this.displayLabel) return str;
+    const match = this.getOptions().find((o) => String(o.value) === str);
+    return match ? (match.label || match.value) : str;
+  }
+
+  _getFullTooltipText() {
+    if (this.formatFullTooltip) {
+      return this.formatFullTooltip(this.value, this.selectedSet, this.getOptions());
+    }
+    if (this.mode === 'multi') {
+      if (this.selectedSet.size > 0) {
+        return Array.from(this.selectedSet).join(', ');
+      }
+      return this.value;
+    }
+    return this._labelForValue(this.value);
+  }
+
+  _syncInputDisplay() {
+    if (this.mode === 'single') {
+      this.input.value = this._labelForValue(this.value);
+    } else {
+      this.input.value = this.value;
+    }
+    this._syncAutoWidth();
+    this._syncTooltip();
+  }
+
+  _syncAutoWidth() {
+    if (!this.autoExpand) return;
+    const text = this.input.value || this.input.placeholder || '';
+    const textPx = measureInputTextPx(text, this.input);
+    // 10px left padding + 28px right padding/chevron + 10px breathing room
+    const targetPx = Math.max(this.minWidth, Math.ceil(textPx + 48));
+    this.container.style.width = `${targetPx}px`;
+  }
+
+  _syncTooltip() {
+    const full = String(this._getFullTooltipText() || '').trim();
+    if (!full) {
+      this.input.removeAttribute('title');
+      return;
+    }
+    const clipped = this.input.clientWidth > 0 && this.input.scrollWidth > this.input.clientWidth + 1;
+    const summarized = full !== this.input.value;
+    if (clipped || summarized) {
+      this.input.title = full;
+    } else {
+      this.input.removeAttribute('title');
+    }
+  }
+
   _bindEvents() {
+    this.input.addEventListener('mouseenter', () => this._syncTooltip());
+
+    this.input.addEventListener('mousedown', (ev) => {
+      if (!this.selectOnly || this._disabled) return;
+      ev.preventDefault();
+      if (this.open) {
+        this.closeMenu();
+      } else {
+        this.input.focus();
+        this.openMenu();
+      }
+    });
+
     this.input.addEventListener('focus', () => {
-      if (this._disabled) return;
+      if (this._disabled || this.selectOnly) return;
       this.filterText = '';
       this.openMenu();
     });
 
     this.input.addEventListener('input', () => {
+      if (this.selectOnly) return;
       const raw = this.input.value;
       this.filterText = raw;
       if (this.mode === 'single') {
         if (!this.strict) {
-          this.value = raw;
+          const opts = this.getOptions();
+          const exact = opts.find((o) => o.value === raw || o.label === raw);
+          this.value = exact ? exact.value : raw;
           this.onChange(this.value);
         } else {
-          const exact = this.getOptions().find((o) => o.value === raw);
+          const opts = this.getOptions();
+          const exact = opts.find((o) => o.value === raw || o.label === raw);
           if (exact) {
             this.value = exact.value;
             this.onChange(this.value);
           }
         }
       } else {
-        if (raw.trim() === '') {
+        if (this.strict) {
+          // Strict multi-select (e.g. Plotter Field Path): typing filters menu options only.
+        } else if (raw.trim() === '') {
           this.selectedSet.clear();
           this.freeText = '';
           this.value = '';
@@ -183,12 +300,20 @@ export class SearchCombobox {
           }
         }
       }
+      this._syncAutoWidth();
+      this._syncTooltip();
       this.openMenu();
     });
 
     this.input.addEventListener('keydown', (ev) => {
       if (ev.key === 'Escape') {
         this.closeMenu();
+        return;
+      }
+      if (this.selectOnly && (ev.key === ' ' || ev.key === 'Spacebar')) {
+        ev.preventDefault();
+        if (this.open) this.closeMenu();
+        else this.openMenu();
         return;
       }
       if (ev.key === 'ArrowDown') {
@@ -214,7 +339,11 @@ export class SearchCombobox {
           } else {
             this._toggleMultiAt(this.activeIndex, !this.selectedSet.has(opt.value), ev.shiftKey);
           }
-        } else if (this.strict) {
+        } else if (this.selectOnly) {
+          ev.preventDefault();
+          if (this.open) this.closeMenu();
+          else this.openMenu();
+        } else if (this.strict && this.mode === 'single') {
           this._enforceStrict();
         }
       }
@@ -237,12 +366,25 @@ export class SearchCombobox {
       ev.preventDefault();
     });
 
-    document.addEventListener('mousedown', (ev) => {
+    this._onDocMouseDown = (ev) => {
       if (!this.open) return;
       if (!this.container.contains(ev.target)) {
         this.closeMenu();
       }
-    });
+    };
+    document.addEventListener('mousedown', this._onDocMouseDown);
+  }
+
+  destroy() {
+    if (this._onDocMouseDown) {
+      document.removeEventListener('mousedown', this._onDocMouseDown);
+      this._onDocMouseDown = null;
+    }
+  }
+
+  syncLayout() {
+    this._syncAutoWidth();
+    this._syncTooltip();
   }
 
   _enforceStrict() {
@@ -250,17 +392,17 @@ export class SearchCombobox {
     const opts = this.getOptions();
     if (!opts.length) {
       this.value = '';
-      this.input.value = '';
+      this._syncInputDisplay();
       return;
     }
-    const match = opts.find((o) => o.value === this.input.value);
+    const match = opts.find((o) => o.value === this.input.value || (this.displayLabel && o.label === this.input.value));
     if (match) {
       this.value = match.value;
     } else {
       const stillValid = opts.find((o) => o.value === this.value);
       this.value = stillValid ? stillValid.value : opts[0].value;
-      this.input.value = this.value;
     }
+    this._syncInputDisplay();
   }
 
   setDisabled(flag) {
@@ -272,7 +414,6 @@ export class SearchCombobox {
 
   setValue(val, { silent = false } = {}) {
     this.value = String(val ?? '');
-    this.input.value = this.value;
     this.freeText = '';
     if (this.mode === 'multi') {
       if (this.parseMultiValue) {
@@ -280,8 +421,40 @@ export class SearchCombobox {
         this.selectedSet = parsed || new Set();
       } else if (!this.value) {
         this.selectedSet = new Set();
+      } else {
+        const opts = this.getOptions();
+        const exact = opts.find((o) => o.value === this.value);
+        if (exact) {
+          this.selectedSet = new Set([exact.value]);
+          this.value = this.formatMultiValue(this.selectedSet, opts);
+        }
       }
     }
+    this._syncInputDisplay();
+    if (!silent) {
+      this.onChange(this.value, this.selectedSet);
+    }
+  }
+
+  setSelectedValues(values, { silent = false } = {}) {
+    if (this.mode !== 'multi') {
+      const first = Array.isArray(values) ? values[0] : Array.from(values || [])[0];
+      this.setValue(first ?? '', { silent });
+      return;
+    }
+    const opts = this.getOptions();
+    const validSet = this.strict ? new Set(opts.map((o) => o.value)) : null;
+    this.selectedSet = new Set();
+    for (const v of (values || [])) {
+      const s = String(v);
+      if (!validSet || validSet.has(s)) {
+        this.selectedSet.add(s);
+      }
+    }
+    this.freeText = '';
+    this.value = this.formatMultiValue(this.selectedSet, opts);
+    this._syncInputDisplay();
+    if (this.open) this._renderMenu();
     if (!silent) {
       this.onChange(this.value, this.selectedSet);
     }
@@ -295,6 +468,10 @@ export class SearchCombobox {
     return this.selectedSet;
   }
 
+  getSelectedValues() {
+    return Array.from(this.selectedSet);
+  }
+
   isAllSelected() {
     const all = this.getOptions();
     return all.length > 0 && this.selectedSet.size >= all.length;
@@ -302,8 +479,8 @@ export class SearchCombobox {
 
   selectSingle(val) {
     this.value = String(val);
-    this.input.value = this.value;
     this.filterText = '';
+    this._syncInputDisplay();
     this.closeMenu();
     this.onChange(this.value);
   }
@@ -326,10 +503,26 @@ export class SearchCombobox {
     this.lastCheckboxIndex = idx;
     this.freeText = '';
     this.value = this.formatMultiValue(this.selectedSet, this.getOptions());
-    this.input.value = this.value;
     this.filterText = '';
+    this._syncInputDisplay();
     this._renderMenu();
     this.onChange(this.value, this.selectedSet);
+  }
+
+  _positionMenu() {
+    this.menu.style.left = '0';
+    this.menu.style.right = 'auto';
+    if (typeof window === 'undefined') return;
+    const rect = this.menu.getBoundingClientRect();
+    if (rect.right > window.innerWidth - 10) {
+      this.menu.style.left = 'auto';
+      this.menu.style.right = '0';
+      const rect2 = this.menu.getBoundingClientRect();
+      if (rect2.left < 10) {
+        this.menu.style.left = '0';
+        this.menu.style.right = 'auto';
+      }
+    }
   }
 
   openMenu() {
@@ -338,6 +531,7 @@ export class SearchCombobox {
     this.activeIndex = -1;
     this.menu.style.display = 'block';
     this._renderMenu();
+    this._positionMenu();
   }
 
   closeMenu() {
@@ -346,31 +540,47 @@ export class SearchCombobox {
     this.menu.style.display = 'none';
     if (this.strict && this.mode === 'single') {
       this._enforceStrict();
-    } else if (this.mode === 'multi') {
-      this.input.value = this.value;
+    } else {
+      this._syncInputDisplay();
     }
     this.filterText = '';
   }
 
   refresh() {
+    const opts = this.getOptions();
     if (this.strict && this.mode === 'single') {
-      const opts = this.getOptions();
       if (opts.length && !opts.some((o) => o.value === this.value)) {
         this.value = opts[0].value;
-        this.input.value = this.value;
       } else if (!opts.length) {
         this.value = '';
-        this.input.value = '';
       }
+      this._syncInputDisplay();
+    } else if (this.strict && this.mode === 'multi') {
+      const valid = new Set(opts.map((o) => o.value));
+      for (const v of Array.from(this.selectedSet)) {
+        if (!valid.has(v)) this.selectedSet.delete(v);
+      }
+      this.value = this.formatMultiValue(this.selectedSet, opts);
+      this._syncInputDisplay();
+    } else if (this.displayLabel) {
+      this._syncInputDisplay();
     }
-    if (this.open) this._renderMenu();
+    if (this.open) {
+      this._renderMenu();
+      this._positionMenu();
+    }
   }
 
   _filteredOptions() {
     const all = this.getOptions();
+    if (this.selectOnly) return all;
     const rawQ = this.filterText.trim().toLowerCase();
     // In multi-select, if the text equals the formatted selection summary, show all options.
     if (!rawQ || (this.mode === 'multi' && rawQ === this.value.trim().toLowerCase() && (this.selectedSet.size > 0 || rawQ === 'all'))) {
+      return all;
+    }
+    // In single-select with displayLabel, if text equals current option label, show all options.
+    if (this.mode === 'single' && this.displayLabel && rawQ === this._labelForValue(this.value).trim().toLowerCase()) {
       return all;
     }
     return all.filter((o) => {
@@ -401,8 +611,8 @@ export class SearchCombobox {
         for (const o of opts) this.selectedSet.add(o.value);
         this.freeText = '';
         this.value = this.formatMultiValue(this.selectedSet, this.getOptions());
-        this.input.value = this.value;
         this.filterText = '';
+        this._syncInputDisplay();
         this._renderMenu();
         this.onChange(this.value, this.selectedSet);
       });
@@ -414,9 +624,9 @@ export class SearchCombobox {
         this.selectedSet.clear();
         this.freeText = '';
         this.value = '';
-        this.input.value = '';
         this.filterText = '';
         this.lastCheckboxIndex = -1;
+        this._syncInputDisplay();
         this._renderMenu();
         this.onChange(this.value, this.selectedSet);
       });
@@ -464,8 +674,9 @@ export class SearchCombobox {
       main.textContent = opt.label || opt.value;
       row.appendChild(main);
 
+      let sub = null;
       if (opt.sublabel) {
-        const sub = document.createElement('span');
+        sub = document.createElement('span');
         sub.className = 'combo-item-sub';
         sub.textContent = opt.sublabel;
         row.appendChild(sub);
@@ -476,6 +687,18 @@ export class SearchCombobox {
         b.textContent = opt.badge;
         row.appendChild(b);
       }
+
+      const fullTip = [opt.label || opt.value, opt.sublabel, opt.badge].filter(Boolean).join(' · ');
+      row.addEventListener('mouseenter', () => {
+        const mainClip = main.scrollWidth > main.clientWidth + 1;
+        const subClip = sub ? sub.scrollWidth > sub.clientWidth + 1 : false;
+        if (mainClip || subClip) {
+          row.title = fullTip;
+        } else {
+          row.removeAttribute('title');
+        }
+      });
+
       list.appendChild(row);
     }
     this.menu.appendChild(list);

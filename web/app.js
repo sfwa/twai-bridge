@@ -12,8 +12,16 @@ import {
 import {
   SearchCombobox,
   formatNodeIdRanges,
-  listNumericFieldPaths,
 } from './combobox.js';
+import {
+  clearConfigStorage,
+  loadConfigFromStorage,
+  normalizeConfig,
+  parseConfigJson,
+  saveConfigToStorage,
+  serializeConfig,
+} from './config_store.js';
+import { PlotterManager } from './plotter.js';
 import {
   DroneCanProtocolManager,
   HEALTH_LABELS,
@@ -38,14 +46,77 @@ const $ = (id) => document.getElementById(id);
 const MAX_MONITOR_FRAMES = 2500;
 const MAX_MONITOR_TRANSFERS = 1500;
 const RENDER_WINDOW = 250;
-const PLOT_COLORS = ['#FF8000', '#0969da', '#2ea043', '#d29922', '#cf222e', '#8250df'];
-const PLOT_DASH_PATTERNS = [
-  [],
-  [8, 4],
-  [3, 3],
-  [10, 4, 2, 4],
-  [10, 3, 2, 3, 2, 3],
-  [4, 6],
+
+const FLT_DIR_OPTIONS = [
+  { value: 'all', label: 'All' },
+  { value: 'rx', label: 'RX' },
+  { value: 'tx', label: 'TX' },
+];
+
+const FLT_KIND_OPTIONS = [
+  { value: 'all', label: 'All' },
+  { value: 'message', label: 'Messages' },
+  { value: 'request', label: 'Svc Requests' },
+  { value: 'response', label: 'Svc Responses' },
+  { value: 'anonymous', label: 'Anonymous' },
+];
+
+const BRIDGE_MODE_OPTIONS = [
+  { value: 'allocator', label: 'Node ID Allocator (Server)' },
+  { value: 'static', label: 'Static Node ID' },
+  { value: 'dynamic', label: 'Dynamic Allocation Client' },
+];
+
+const BRIDGE_BITRATE_OPTIONS = [
+  { value: '1000000', label: '1000000 (1 Mbps)' },
+  { value: '500000', label: '500000 (500 kbps)' },
+  { value: '250000', label: '250000 (250 kbps)' },
+  { value: '125000', label: '125000 (125 kbps)' },
+];
+
+const LOG_LEVEL_OPTIONS = [
+  { value: '0', label: 'All levels' },
+  { value: '1', label: 'INFO+' },
+  { value: '2', label: 'WARNING+' },
+  { value: '3', label: 'ERROR only' },
+];
+
+const INJ_FORMAT_OPTIONS = [
+  { value: 'classic', label: 'Classic CAN (TAO on)' },
+  { value: 'fd', label: 'CAN FD (TAO off)' },
+];
+
+const EXP_NODE_MATCH_OPTIONS = [
+  { value: 'either', label: 'Source or Destination' },
+  { value: 'src', label: 'Source Only' },
+  { value: 'dst', label: 'Destination Only' },
+];
+
+const EXP_TRAFFIC_OPTIONS = [
+  { value: 'all', label: 'All Traffic' },
+  { value: 'message', label: 'Broadcast Messages' },
+  { value: 'request', label: 'Service Requests' },
+  { value: 'response', label: 'Service Responses' },
+  { value: 'anonymous', label: 'Anonymous Messages' },
+];
+
+const REP_TARGET_OPTIONS = [
+  { value: 'local', label: 'Local Sniffer Playback (Offline Safe)' },
+  { value: 'tx', label: 'Inject onto Bridge Bus (TX)' },
+];
+
+const REP_SPEED_OPTIONS = [
+  { value: '0.25', label: '0.25×' },
+  { value: '0.5', label: '0.5×' },
+  { value: '1', label: '1.0× (Real-time)' },
+  { value: '2', label: '2.0×' },
+  { value: '5', label: '5.0×' },
+  { value: '0', label: 'Burst (Max speed)' },
+];
+
+const BOOL_PARAM_OPTIONS = [
+  { value: 'true', label: 'true' },
+  { value: 'false', label: 'false' },
 ];
 
 function formatDataTypeSelection(selectedSet, allOpts = []) {
@@ -219,10 +290,15 @@ async function boot() {
     injValue: wasm.buildDefaultValue('uavcan.protocol.NodeStatus', 'message'),
     injJobs: new Map(), // id -> { id, label, rateHz, src, dst, sent, timer }
     injNextJobId: 1,
+    injDynamicCombos: [],
+    paramCombos: new Map(), // param name -> SearchCombobox
     plotPaused: false,
-    plotTraces: [], // { id, node, typeName, fieldPath, color, points: [{t, v}] }
-    plotNextId: 1,
   };
+
+  let suppressConfigSave = false;
+  let configSaveTimer = null;
+  let scheduleConfigSave = () => {};
+  let preserveSavedBridgeForm = false;
 
   const capture = new CaptureStore();
   const restored = capture.restore(wasm);
@@ -391,7 +467,29 @@ async function boot() {
     return opts;
   }
 
-  /* ---- Instantiate All Searchable Comboboxes ---- */
+  /* ---- Instantiate All Unified Dropdowns & Searchable Comboboxes ---- */
+
+  const fltDirCombo = new SearchCombobox($('flt-dir-combo'), {
+    selectOnly: true,
+    ariaLabel: 'Filter by direction',
+    initialValue: 'all',
+    getOptions: () => FLT_DIR_OPTIONS,
+    onChange: () => {
+      renderMonitor();
+      scheduleConfigSave();
+    },
+  });
+
+  const fltKindCombo = new SearchCombobox($('flt-kind-combo'), {
+    selectOnly: true,
+    ariaLabel: 'Filter by transfer kind',
+    initialValue: 'all',
+    getOptions: () => FLT_KIND_OPTIONS,
+    onChange: () => {
+      renderMonitor();
+      scheduleConfigSave();
+    },
+  });
 
   const fltNodeCombo = new SearchCombobox($('flt-node-combo'), {
     mode: 'multi',
@@ -400,7 +498,10 @@ async function boot() {
     getOptions: () => getNodeOptions(),
     parseMultiValue: parseNodeMultiSet,
     formatMultiValue: formatNodeIdRanges,
-    onChange: () => renderMonitor(),
+    onChange: () => {
+      renderMonitor();
+      scheduleConfigSave();
+    },
   });
 
   const fltTypeCombo = new SearchCombobox($('flt-type-combo'), {
@@ -409,7 +510,26 @@ async function boot() {
     ariaLabel: 'Filter by data type ID or name',
     getOptions: () => dataTypeOptionsAll,
     formatMultiValue: formatDataTypeSelection,
-    onChange: () => renderMonitor(),
+    onChange: () => {
+      renderMonitor();
+      scheduleConfigSave();
+    },
+  });
+
+  const cfgNodeModeCombo = new SearchCombobox($('cfg-node-mode-combo'), {
+    selectOnly: true,
+    ariaLabel: 'Bridge DroneCAN role',
+    initialValue: 'allocator',
+    getOptions: () => BRIDGE_MODE_OPTIONS,
+    onChange: () => { preserveSavedBridgeForm = true; scheduleConfigSave(); },
+  });
+
+  const cfgBitrateCombo = new SearchCombobox($('cfg-bitrate-combo'), {
+    selectOnly: true,
+    ariaLabel: 'TWAI bitrate',
+    initialValue: '1000000',
+    getOptions: () => BRIDGE_BITRATE_OPTIONS,
+    onChange: () => { preserveSavedBridgeForm = true; scheduleConfigSave(); },
   });
 
   const logNodeCombo = new SearchCombobox($('log-node-combo'), {
@@ -419,7 +539,21 @@ async function boot() {
     getOptions: () => getNodeOptions(),
     parseMultiValue: parseNodeMultiSet,
     formatMultiValue: formatNodeIdRanges,
-    onChange: () => renderLogs(),
+    onChange: () => {
+      renderLogs();
+      scheduleConfigSave();
+    },
+  });
+
+  const logLevelCombo = new SearchCombobox($('log-level-combo'), {
+    selectOnly: true,
+    ariaLabel: 'Minimum log level',
+    initialValue: '0',
+    getOptions: () => LOG_LEVEL_OPTIONS,
+    onChange: () => {
+      renderLogs();
+      scheduleConfigSave();
+    },
   });
 
   const fwTargetCombo = new SearchCombobox($('fw-target-combo'), {
@@ -428,6 +562,7 @@ async function boot() {
     ariaLabel: 'Firmware update target node ID',
     initialValue: '42',
     getOptions: () => getNodeOptions(),
+    onChange: () => scheduleConfigSave(),
   });
 
   const injTypeCombo = new SearchCombobox($('inj-type-combo'), {
@@ -440,7 +575,34 @@ async function boot() {
     onChange: (val) => {
       if (val && wasm.resolveType(val)) {
         selectInjectorType(val);
+        scheduleConfigSave();
       }
+    },
+  });
+
+  const getInjPartOptions = () => {
+    const t = wasm.resolveType(state.injTypeName);
+    if (!t || t.kind === 'message') {
+      return [{ value: 'message', label: 'Broadcast Message' }];
+    }
+    return [
+      { value: 'request', label: 'Service Request' },
+      { value: 'response', label: 'Service Response' },
+    ];
+  };
+
+  const injPartCombo = new SearchCombobox($('inj-part-combo'), {
+    selectOnly: true,
+    ariaLabel: 'Injector transfer kind',
+    initialValue: state.injPart,
+    getOptions: getInjPartOptions,
+    onChange: (val) => {
+      state.injPart = val;
+      injDstCombo.setDisabled(state.injPart === 'message');
+      state.injValue = wasm.buildDefaultValue(state.injTypeName, state.injPart);
+      renderInjectorFields();
+      updateInjectorPreview();
+      scheduleConfigSave();
     },
   });
 
@@ -450,7 +612,10 @@ async function boot() {
     ariaLabel: 'Injector source node ID',
     initialValue: '127',
     getOptions: () => getNodeOptions({ includeLocal: true, includeAnonymous: true }),
-    onChange: () => updateInjectorPreview(),
+    onChange: () => {
+      updateInjectorPreview();
+      scheduleConfigSave();
+    },
   });
 
   const injDstCombo = new SearchCombobox($('inj-dst-combo'), {
@@ -459,7 +624,21 @@ async function boot() {
     ariaLabel: 'Injector destination node ID',
     initialValue: '42',
     getOptions: () => getNodeOptions(),
-    onChange: () => updateInjectorPreview(),
+    onChange: () => {
+      updateInjectorPreview();
+      scheduleConfigSave();
+    },
+  });
+
+  const injFormatCombo = new SearchCombobox($('inj-format-combo'), {
+    selectOnly: true,
+    ariaLabel: 'Injector frame format',
+    initialValue: 'classic',
+    getOptions: () => INJ_FORMAT_OPTIONS,
+    onChange: () => {
+      updateInjectorPreview();
+      scheduleConfigSave();
+    },
   });
 
   const expNodeMinCombo = new SearchCombobox($('exp-node-min-combo'), {
@@ -467,7 +646,10 @@ async function boot() {
     placeholder: '0',
     ariaLabel: 'Minimum node ID',
     getOptions: () => getNodeOptions(),
-    onChange: () => renderCapturePanel(),
+    onChange: () => {
+      renderCapturePanel();
+      scheduleConfigSave();
+    },
   });
 
   const expNodeMaxCombo = new SearchCombobox($('exp-node-max-combo'), {
@@ -475,7 +657,10 @@ async function boot() {
     placeholder: '127',
     ariaLabel: 'Maximum node ID',
     getOptions: () => getNodeOptions(),
-    onChange: () => renderCapturePanel(),
+    onChange: () => {
+      renderCapturePanel();
+      scheduleConfigSave();
+    },
   });
 
   const expNodeListCombo = new SearchCombobox($('exp-node-list-combo'), {
@@ -485,7 +670,32 @@ async function boot() {
     getOptions: () => getNodeOptions(),
     parseMultiValue: parseNodeMultiSet,
     formatMultiValue: formatNodeIdRanges,
-    onChange: () => renderCapturePanel(),
+    onChange: () => {
+      renderCapturePanel();
+      scheduleConfigSave();
+    },
+  });
+
+  const expNodeMatchCombo = new SearchCombobox($('exp-node-match-combo'), {
+    selectOnly: true,
+    ariaLabel: 'Export node match mode',
+    initialValue: 'either',
+    getOptions: () => EXP_NODE_MATCH_OPTIONS,
+    onChange: () => {
+      renderCapturePanel();
+      scheduleConfigSave();
+    },
+  });
+
+  const expTrafficCombo = new SearchCombobox($('exp-traffic-combo'), {
+    selectOnly: true,
+    ariaLabel: 'Export traffic type filter',
+    initialValue: 'all',
+    getOptions: () => EXP_TRAFFIC_OPTIONS,
+    onChange: () => {
+      renderCapturePanel();
+      scheduleConfigSave();
+    },
   });
 
   const expDtidCombo = new SearchCombobox($('exp-dtid-combo'), {
@@ -494,66 +704,50 @@ async function boot() {
     ariaLabel: 'Filter export by data type ID or name',
     getOptions: () => dataTypeOptionsAll,
     formatMultiValue: formatDataTypeSelection,
-    onChange: () => renderCapturePanel(),
-  });
-
-  const plotNodeCombo = new SearchCombobox($('plot-node-combo'), {
-    mode: 'multi',
-    placeholder: 'All nodes or pick…',
-    ariaLabel: 'Plotter nodes',
-    getOptions: () => getNodeOptions(),
-    parseMultiValue: parseNodeMultiSet,
-    formatMultiValue: formatNodeIdRanges,
-  });
-
-  const defaultPlotType = wasm.resolveType('uavcan.equipment.air_data.RawAirData')
-    ? 'uavcan.equipment.air_data.RawAirData'
-    : (dataTypeOptionsMessages[0]?.value || '');
-
-  const getValidPlotFieldOptions = () => {
-    const tName = plotTypeCombo ? plotTypeCombo.getValue() : defaultPlotType;
-    return listNumericFieldPaths(wasm, tName, 'message').map((p) => ({
-      value: p.path,
-      label: p.path,
-      badge: p.typeLabel,
-      searchText: `${p.path} ${p.typeLabel}`,
-    }));
-  };
-
-  let plotFieldCombo;
-  const plotTypeCombo = new SearchCombobox($('plot-type-combo'), {
-    mode: 'single',
-    strict: true,
-    placeholder: 'Search message type by ID or name…',
-    ariaLabel: 'Plotter data type',
-    initialValue: defaultPlotType,
-    getOptions: () => dataTypeOptionsMessages,
     onChange: () => {
-      if (plotFieldCombo) {
-        const opts = getValidPlotFieldOptions();
-        plotFieldCombo.setValue(opts[0]?.value || '', { silent: true });
-        plotFieldCombo.refresh();
-      }
+      renderCapturePanel();
+      scheduleConfigSave();
     },
   });
 
-  const initialPlotFieldOpts = getValidPlotFieldOptions();
-  const initialPlotField = initialPlotFieldOpts.some((o) => o.value === 'differential_pressure')
-    ? 'differential_pressure'
-    : (initialPlotFieldOpts[0]?.value || '');
+  const repTargetCombo = new SearchCombobox($('rep-target-combo'), {
+    selectOnly: true,
+    ariaLabel: 'Replay destination',
+    initialValue: 'local',
+    getOptions: () => REP_TARGET_OPTIONS,
+    onChange: (val) => {
+      replay.target = val;
+      scheduleConfigSave();
+    },
+  });
 
-  plotFieldCombo = new SearchCombobox($('plot-field-combo'), {
-    mode: 'single',
-    strict: true,
-    placeholder: 'Select valid field path…',
-    ariaLabel: 'Plotter field path',
-    initialValue: initialPlotField,
-    getOptions: getValidPlotFieldOptions,
+  const repSpeedCombo = new SearchCombobox($('rep-speed-combo'), {
+    selectOnly: true,
+    ariaLabel: 'Replay playback speed',
+    initialValue: '1',
+    getOptions: () => REP_SPEED_OPTIONS,
+    onChange: (val) => {
+      replay.speed = Number(val);
+      scheduleConfigSave();
+    },
+  });
+
+  const plotter = new PlotterManager({
+    container: $('plot-charts-container'),
+    wasm,
+    getNodeOptions,
+    getMessageTypeOptions: () => dataTypeOptionsMessages,
+    parseNodeMultiSet,
+    onCountChange: (count) => {
+      $('cnt-plot').textContent = String(count);
+    },
+    onConfigChange: () => scheduleConfigSave(),
+    toast,
   });
 
   const nodeCombos = [
     fltNodeCombo, logNodeCombo, fwTargetCombo, injSrcCombo, injDstCombo,
-    expNodeMinCombo, expNodeMaxCombo, expNodeListCombo, plotNodeCombo,
+    expNodeMinCombo, expNodeMaxCombo, expNodeListCombo,
   ];
 
   function ingestFrame(frame, { fromTx = false, fromReplay = false } = {}) {
@@ -614,7 +808,9 @@ async function boot() {
         if (fromTx) {
           transport.notifyDemoTransfer(chosen, dec);
         }
-        recordPlotPoints(chosen, dec);
+        if (plotter.recordTransfer(chosen, dec)) {
+          state.dirtyPlot = true;
+        }
       }
     }
 
@@ -649,12 +845,14 @@ async function boot() {
     if (st.udp_mcast) $('meta-udp').textContent = st.udp_mcast;
     $('meta-mode').textContent = `${st.node_mode || 'allocator'} (#${st.node_id ?? '?'})`;
     if (st.hardware) $('bridge-hw-pill').textContent = st.hardware;
-    if (st.node_mode) $('cfg-node-mode').value = st.node_mode;
-    if (st.static_node_id !== undefined) $('cfg-static-id').value = st.static_node_id;
-    if (st.preferred_node_id !== undefined) $('cfg-pref-id').value = st.preferred_node_id;
-    if (st.allocator_min_id !== undefined) $('cfg-alloc-min').value = st.allocator_min_id;
-    if (st.allocator_max_id !== undefined) $('cfg-alloc-max').value = st.allocator_max_id;
-    if (st.can_bitrate !== undefined) $('cfg-bitrate').value = String(st.can_bitrate);
+    if (!preserveSavedBridgeForm) {
+      if (st.node_mode) cfgNodeModeCombo.setValue(st.node_mode, { silent: true });
+      if (st.static_node_id !== undefined) $('cfg-static-id').value = st.static_node_id;
+      if (st.preferred_node_id !== undefined) $('cfg-pref-id').value = st.preferred_node_id;
+      if (st.allocator_min_id !== undefined) $('cfg-alloc-min').value = st.allocator_min_id;
+      if (st.allocator_max_id !== undefined) $('cfg-alloc-max').value = st.allocator_max_id;
+      if (st.can_bitrate !== undefined) cfgBitrateCombo.setValue(String(st.can_bitrate), { silent: true });
+    }
     if (Array.isArray(st.allocations)) {
       for (const a of st.allocations) {
         if (a.node_id && a.unique_id) proto.allocations.set(Number(a.node_id), String(a.unique_id));
@@ -667,8 +865,8 @@ async function boot() {
 
   function getMonitorFilters() {
     return {
-      dir: $('flt-dir').value,
-      kind: $('flt-kind').value,
+      dir: fltDirCombo.getValue() || 'all',
+      kind: fltKindCombo.getValue() || 'all',
       nodeSet: parseNodeFilter(fltNodeCombo.getValue()),
       dtidSet: fltTypeCombo.getSelectedSet(),
       dtidAll: fltTypeCombo.isAllSelected(),
@@ -897,9 +1095,12 @@ async function boot() {
         `<li><span class="k">Hardware Unique ID</span><span class="v">${esc(node.uniqueIdHex || '—')}</span></li>` +
         `</ul>`;
 
+      for (const c of state.paramCombos.values()) c.destroy();
+      state.paramCombos.clear();
+
       $('params-tbody').innerHTML = node.params.map((p) => {
         const inputHtml = p.type === 'boolean'
-          ? `<select class="mono" data-param-in="${esc(p.name)}"><option value="true"${p.value ? ' selected' : ''}>true</option><option value="false"${!p.value ? ' selected' : ''}>false</option></select>`
+          ? `<div style="width:92px" data-param-bool-slot="${esc(p.name)}" data-param-bool-val="${p.value ? 'true' : 'false'}"></div>`
           : `<input type="${p.type === 'string' ? 'text' : 'number'}" step="any" class="mono" style="width:110px" data-param-in="${esc(p.name)}" value="${esc(p.value)}">`;
         return `<tr>` +
           `<td class="mono">${p.index}</td>` +
@@ -912,9 +1113,22 @@ async function boot() {
           `<td><button class="btn btn-sm" data-param-send="${esc(p.name)}" data-param-type="${esc(p.type)}">Send</button></td>` +
           '</tr>';
       }).join('') || `<tr><td colspan="8" class="muted" style="text-align:center;padding:12px">${node.paramsLoading ? 'Fetching parameters…' : 'Click Fetch All to query parameters.'}</td></tr>`;
+
+      $('params-tbody').querySelectorAll('[data-param-bool-slot]').forEach((slot) => {
+        const pName = slot.dataset.paramBoolSlot;
+        const pVal = slot.dataset.paramBoolVal === 'true' ? 'true' : 'false';
+        const combo = new SearchCombobox(slot, {
+          selectOnly: true,
+          ariaLabel: `Parameter ${pName}`,
+          initialValue: pVal,
+          getOptions: () => BOOL_PARAM_OPTIONS,
+        });
+        state.paramCombos.set(pName, combo);
+      });
     }
 
     for (const c of nodeCombos) c.refresh();
+    plotter.refreshNodeCombos();
   }
 
   /* ---- Tab 3: Bridge ---- */
@@ -930,7 +1144,7 @@ async function boot() {
 
   function renderLogs() {
     $('cnt-logs').textContent = String(proto.logs.length);
-    const minLvl = Number($('log-level-filter').value) || 0;
+    const minLvl = Number(logLevelCombo.getValue()) || 0;
     const nodeSet = parseNodeFilter(logNodeCombo.getValue());
     const q = $('log-text-filter').value.trim().toLowerCase();
     const logs = proto.logs.filter((l) => {
@@ -996,6 +1210,7 @@ async function boot() {
       if (!btn) return;
       const p = INJECTOR_PRESETS[Number(btn.dataset.preset)];
       selectInjectorType(p.type, p.part, structuredClone(p.val));
+      scheduleConfigSave();
     });
   }
 
@@ -1007,15 +1222,13 @@ async function boot() {
       injTypeCombo.setValue(t.name, { silent: true });
     }
 
-    const partSel = $('inj-part');
     if (t.kind === 'message') {
-      partSel.innerHTML = '<option value="message">Broadcast Message</option>';
       state.injPart = 'message';
     } else {
-      partSel.innerHTML = '<option value="request">Service Request</option><option value="response">Service Response</option>';
       state.injPart = partOverride === 'response' ? 'response' : 'request';
     }
-    partSel.value = state.injPart;
+    injPartCombo.setValue(state.injPart, { silent: true });
+    injPartCombo.refresh();
     injDstCombo.setDisabled(state.injPart === 'message');
     state.injValue = valOverride !== null ? valOverride : wasm.buildDefaultValue(t, state.injPart);
     renderInjectorFields();
@@ -1035,6 +1248,8 @@ async function boot() {
   }
 
   function renderInjectorFields() {
+    for (const c of state.injDynamicCombos) c.destroy();
+    state.injDynamicCombos = [];
     $('inj-json-editor').value = JSON.stringify(state.injValue, null, 2);
     const container = $('inj-form-container');
     container.innerHTML = '';
@@ -1049,6 +1264,7 @@ async function boot() {
         cb.addEventListener('change', () => {
           setValueAtPath(state.injValue, path, cb.checked);
           syncJsonAndPreview();
+          scheduleConfigSave();
         });
         return cb;
       }
@@ -1058,42 +1274,33 @@ async function boot() {
         ? Object.entries(ctable).filter(([k]) => k.startsWith(prefix))
         : [];
       if (enumEntries.length > 0 && field.code !== 'float') {
-        const wrap = document.createElement('div');
-        wrap.style.display = 'flex';
-        wrap.style.gap = '6px';
-        const sel = document.createElement('select');
-        sel.className = 'mono';
-        sel.style.flex = '1';
-        for (const [k, v] of enumEntries) {
-          const opt = document.createElement('option');
-          opt.value = String(v);
-          opt.textContent = `${v} · ${k}`;
-          sel.appendChild(opt);
-        }
-        const customOpt = document.createElement('option');
-        customOpt.value = '__custom__';
-        customOpt.textContent = 'custom…';
-        sel.appendChild(customOpt);
-        const inp = document.createElement('input');
-        inp.type = 'text';
-        inp.className = 'mono';
-        inp.style.width = '90px';
-        inp.value = String(curVal ?? 0);
-        sel.value = enumEntries.some(([, v]) => String(v) === String(curVal)) ? String(curVal) : '__custom__';
-        sel.addEventListener('change', () => {
-          if (sel.value !== '__custom__') {
-            inp.value = sel.value;
-            setValueAtPath(state.injValue, path, Number(sel.value));
+        const enumOpts = enumEntries.map(([k, v]) => ({
+          value: String(v),
+          label: `${v} · ${k}`,
+          searchText: `${v} ${k}`,
+        }));
+        const slot = document.createElement('div');
+        const combo = new SearchCombobox(slot, {
+          mode: 'single',
+          strict: false,
+          displayLabel: true,
+          placeholder: 'Select enum or enter integer…',
+          ariaLabel: `${field.name} enum value`,
+          initialValue: String(curVal ?? 0),
+          getOptions: () => enumOpts,
+          onChange: (raw) => {
+            const trimmed = String(raw ?? '').trim();
+            let parsed;
+            if (/^-?\d+$/.test(trimmed)) parsed = Number(trimmed);
+            else if (field.bits > 53 || /^0x[0-9a-f]+$/i.test(trimmed)) parsed = trimmed;
+            else parsed = Number(trimmed) || 0;
+            setValueAtPath(state.injValue, path, parsed);
             syncJsonAndPreview();
-          }
+            scheduleConfigSave();
+          },
         });
-        inp.addEventListener('input', () => {
-          const num = /^-?\d+$/.test(inp.value.trim()) ? Number(inp.value.trim()) : inp.value.trim();
-          setValueAtPath(state.injValue, path, num);
-          syncJsonAndPreview();
-        });
-        wrap.append(sel, inp);
-        return wrap;
+        state.injDynamicCombos.push(combo);
+        return slot;
       }
 
       const inp = document.createElement('input');
@@ -1109,6 +1316,7 @@ async function boot() {
         else parsed = Number(raw);
         setValueAtPath(state.injValue, path, parsed);
         syncJsonAndPreview();
+        scheduleConfigSave();
       });
       return inp;
     };
@@ -1125,26 +1333,28 @@ async function boot() {
         const row = document.createElement('div');
         row.className = 'dsdl-row';
         row.innerHTML = `<div class="dsdl-row-label"><strong>union tag</strong><span class="dsdl-row-type">select active member</span></div>`;
-        const sel = document.createElement('select');
-        sel.className = 'mono';
-        for (const f of fields) {
-          const opt = document.createElement('option');
-          opt.value = f.name;
-          opt.textContent = f.name;
-          if (f.name === activeName) opt.selected = true;
-          sel.appendChild(opt);
-        }
-        sel.addEventListener('change', () => {
-          const chosen = fields.find((f) => f.name === sel.value);
-          const fresh = {};
-          fresh[chosen.name] = chosen.arrayMode === 'dynamic' ? []
-            : (chosen.code === 'struct' ? wasm.buildDefaultValue(chosen.nestedType, 'message') : 0);
-          if (path.length === 0) state.injValue = fresh;
-          else setValueAtPath(state.injValue, path, fresh);
-          renderInjectorFields();
-          updateInjectorPreview();
+        const slot = document.createElement('div');
+        const unionOpts = fields.filter((f) => f.name).map((f) => ({ value: f.name, label: f.name }));
+        const unionCombo = new SearchCombobox(slot, {
+          selectOnly: true,
+          ariaLabel: 'Union active member',
+          initialValue: activeName || '',
+          getOptions: () => unionOpts,
+          onChange: (chosenName) => {
+            const chosen = fields.find((f) => f.name === chosenName);
+            if (!chosen) return;
+            const fresh = {};
+            fresh[chosen.name] = chosen.arrayMode === 'dynamic' ? []
+              : (chosen.code === 'struct' ? wasm.buildDefaultValue(chosen.nestedType, 'message') : 0);
+            if (path.length === 0) state.injValue = fresh;
+            else setValueAtPath(state.injValue, path, fresh);
+            renderInjectorFields();
+            updateInjectorPreview();
+            scheduleConfigSave();
+          },
         });
-        row.appendChild(sel);
+        state.injDynamicCombos.push(unionCombo);
+        row.appendChild(slot);
         parentEl.appendChild(row);
         const f = fields.find((x) => x.name === activeName);
         if (f) renderField(parentEl, tDef, partKey, f, [...path, f.name]);
@@ -1281,7 +1491,7 @@ async function boot() {
 
   function buildInjectorPacketPlan() {
     const typeDef = wasm.resolveType(state.injTypeName);
-    const canfd = $('inj-format').value === 'fd';
+    const canfd = injFormatCombo.getValue() === 'fd';
     const srcNodeId = (parseInt(injSrcCombo.getValue(), 10) || 0) & 0x7F;
     const dstNodeId = (parseInt(injDstCombo.getValue(), 10) || 0) & 0x7F;
     const priority = Number($('inj-priority').value) & 0x1F;
@@ -1372,8 +1582,8 @@ async function boot() {
       nodeMin: expNodeMinCombo.getValue().trim(),
       nodeMax: expNodeMaxCombo.getValue().trim(),
       nodeList: expNodeListCombo.getValue().trim(),
-      nodeMatch: $('exp-node-match').value,
-      trafficType: $('exp-traffic').value,
+      nodeMatch: expNodeMatchCombo.getValue() || 'either',
+      trafficType: expTrafficCombo.getValue() || 'all',
       dtidSet: expDtidCombo.getSelectedSet(),
       dtidAll: expDtidCombo.isAllSelected(),
       dtidQuery: expDtidCombo.getValue().trim(),
@@ -1448,175 +1658,262 @@ async function boot() {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
-  /* ---- Tab 8: Real-Time Plotter ---- */
+  /* ---- UI & Bridge Configuration Persistence (localStorage + JSON) ---- */
 
-  function addPlotTrace(nodeSpec, typeName, fieldPath) {
-    const validPaths = listNumericFieldPaths(wasm, typeName, 'message');
-    if (!validPaths.some((p) => p.path === fieldPath)) {
-      toast(`"${fieldPath}" is not a valid field path for ${typeName}`, 'err');
-      return false;
-    }
-    const rawNode = String(nodeSpec || '').trim();
-    const parsedNodes = (!rawNode || rawNode === '*' || rawNode.toLowerCase() === 'all')
-      ? null
-      : parseNodeFilter(rawNode);
-    const id = state.plotNextId++;
-    const color = PLOT_COLORS[(id - 1) % PLOT_COLORS.length];
-    const series = new Map();
-    if (parsedNodes) {
-      const sorted = Array.from(parsedNodes).sort((a, b) => a - b);
-      sorted.forEach((nid, idx) => {
-        series.set(nid, { nodeId: nid, dashIdx: idx, points: [], lastVal: null });
-      });
-    }
-    state.plotTraces.push({
-      id,
-      nodes: parsedNodes, // null = all nodes
-      nodeLabel: parsedNodes ? formatNodeIdRanges(parsedNodes) : 'all',
-      typeName,
-      fieldPath,
-      color,
-      series,
-    });
-    renderPlotLegend();
-    state.dirtyPlot = true;
-    return true;
+  function collectCurrentConfig() {
+    return {
+      connection: {
+        bridgeHost: $('bridge-host').value.trim(),
+        localNodeId: state.localNodeId,
+      },
+      bridge: {
+        node_mode: cfgNodeModeCombo.getValue() || 'allocator',
+        static_node_id: Number($('cfg-static-id').value) || 127,
+        preferred_node_id: Number($('cfg-pref-id').value) || 0,
+        allocator_min_id: Number($('cfg-alloc-min').value) || 1,
+        allocator_max_id: Number($('cfg-alloc-max').value) || 125,
+        can_bitrate: Number(cfgBitrateCombo.getValue()) || 1000000,
+      },
+      ui: {
+        activeTab: state.activeTab,
+        monitor: {
+          view: state.monView,
+          dissectorTab: state.dissectorTab,
+          dir: fltDirCombo.getValue() || 'all',
+          kind: fltKindCombo.getValue() || 'all',
+          nodes: fltNodeCombo.getValue(),
+          types: fltTypeCombo.getSelectedValues(),
+          typeQuery: fltTypeCombo.getValue(),
+          autoScroll: $('chk-autoscroll').checked,
+        },
+        logs: {
+          nodes: logNodeCombo.getValue(),
+          level: logLevelCombo.getValue() || '0',
+          text: $('log-text-filter').value,
+        },
+        firmware: {
+          targetNode: fwTargetCombo.getValue(),
+        },
+        injector: {
+          typeName: state.injTypeName,
+          part: state.injPart,
+          mode: state.injMode,
+          priority: Number($('inj-priority').value) || 0,
+          srcNode: injSrcCombo.getValue(),
+          dstNode: injDstCombo.getValue(),
+          format: injFormatCombo.getValue() || 'classic',
+          tid: Number($('inj-tid').value),
+          rateHz: Number($('inj-rate-hz').value) || 5,
+          value: state.injValue,
+        },
+        capture: {
+          autoPersist: $('chk-cap-auto').checked,
+          exportFilters: {
+            startSec: $('exp-start').value,
+            endSec: $('exp-end').value,
+            nodeMin: expNodeMinCombo.getValue(),
+            nodeMax: expNodeMaxCombo.getValue(),
+            nodeList: expNodeListCombo.getValue(),
+            nodeMatch: expNodeMatchCombo.getValue() || 'either',
+            trafficType: expTrafficCombo.getValue() || 'all',
+            dtids: expDtidCombo.getSelectedValues(),
+            dtidQuery: expDtidCombo.getValue(),
+          },
+          replay: {
+            target: repTargetCombo.getValue() || 'local',
+            speed: repSpeedCombo.getValue() || '1',
+            loop: $('rep-loop').checked,
+          },
+        },
+        plotter: plotter.exportConfig(),
+      },
+    };
   }
 
-  function recordPlotPoints(transfer, decoded) {
-    if (state.plotPaused || !state.plotTraces.length) return;
-    const nowSec = performance.now() / 1000;
-    for (const tr of state.plotTraces) {
-      if (tr.typeName !== decoded.type.name) continue;
-      if (tr.nodes !== null && !tr.nodes.has(transfer.source)) continue;
-      const v = getFieldByPath(decoded.value, tr.fieldPath);
-      if (v === undefined) continue;
-      let s = tr.series.get(transfer.source);
-      if (!s) {
-        s = { nodeId: transfer.source, dashIdx: tr.series.size, points: [], lastVal: null };
-        tr.series.set(transfer.source, s);
-      }
-      s.points.push({ t: nowSec, v });
-      s.lastVal = v;
-      if (s.points.length > 600) s.points.shift();
-      state.dirtyPlot = true;
-    }
-  }
-
-  function dashSwatchSvg(color, dashIdx) {
-    const dash = PLOT_DASH_PATTERNS[dashIdx % PLOT_DASH_PATTERNS.length];
-    const da = dash.length ? ` stroke-dasharray="${dash.join(',')}"` : '';
-    return `<svg width="24" height="8" viewBox="0 0 24 8" aria-hidden="true" style="flex:0 0 auto">` +
-      `<line x1="0" y1="4" x2="24" y2="4" stroke="${color}" stroke-width="2.2"${da}/></svg>`;
-  }
-
-  function renderPlotLegend() {
-    $('cnt-plot').textContent = String(state.plotTraces.length);
-    const items = [];
-    for (const tr of state.plotTraces) {
-      const shortType = tr.typeName.split('.').slice(-2).join('.');
-      const seriesList = Array.from(tr.series.values()).sort((a, b) => a.nodeId - b.nodeId);
-      if (!seriesList.length) {
-        items.push(
-          `<span class="pill" style="background:var(--surface);border:1px solid var(--border);color:var(--ink)">` +
-          `${dashSwatchSvg(tr.color, 0)} ` +
-          `[${esc(tr.nodeLabel)}] ${esc(shortType)}.${esc(tr.fieldPath)} ` +
-          `<button class="btn btn-sm" style="height:18px;padding:0 5px;border:0;background:transparent" data-rm-trace="${tr.id}">×</button></span>`
-        );
-      } else {
-        const nodeParts = seriesList.map((s) =>
-          `<span style="display:inline-flex;align-items:center;gap:4px">${dashSwatchSvg(tr.color, s.dashIdx)}` +
-          `#${s.nodeId}${s.lastVal !== null ? `=<strong>${Number(s.lastVal.toPrecision(5))}</strong>` : ''}</span>`
-        ).join('<span class="muted"> · </span>');
-        items.push(
-          `<span class="pill" style="background:var(--surface);border:1px solid var(--border);color:var(--ink);gap:6px">` +
-          `<span>${esc(shortType)}.${esc(tr.fieldPath)}:</span> ${nodeParts} ` +
-          `<button class="btn btn-sm" style="height:18px;padding:0 5px;border:0;background:transparent" data-rm-trace="${tr.id}">×</button></span>`
-        );
-      }
-    }
-    $('plot-legend').innerHTML = items.join('') ||
-      '<span class="muted" style="font-size:12px">Select nodes, a data type, and a valid field path, then click <strong>Add Trace</strong>.</span>';
-  }
-
-  function drawPlotCanvas() {
-    const canvas = $('plot-canvas');
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    const W = canvas.width;
-    const H = canvas.height;
-    ctx.clearRect(0, 0, W, H);
-
-    const style = getComputedStyle(document.documentElement);
-    const borderCol = style.getPropertyValue('--border').trim() || '#2f373f';
-    const mutedCol = style.getPropertyValue('--muted').trim() || '#9aa5b1';
-
-    const pad = { l: 64, r: 18, t: 16, b: 28 };
-    const pw = W - pad.l - pad.r;
-    const ph = H - pad.t - pad.b;
-
-    const allPts = [];
-    for (const tr of state.plotTraces) {
-      for (const s of tr.series.values()) {
-        for (const p of s.points) allPts.push(p);
-      }
-    }
-    if (allPts.length < 2) {
-      ctx.fillStyle = mutedCol;
-      ctx.font = '13px monospace';
-      ctx.fillText('Waiting for numeric samples…', pad.l + 12, H / 2);
+  function updateConfigStorageStatus(info) {
+    const el = $('cfg-storage-status');
+    if (!el) return;
+    if (!info) {
+      el.textContent = 'Automatically saved to localStorage';
       return;
     }
-    let tMin = Infinity;
-    let tMax = -Infinity;
-    let vMin = Infinity;
-    let vMax = -Infinity;
-    for (const p of allPts) {
-      if (p.t < tMin) tMin = p.t;
-      if (p.t > tMax) tMax = p.t;
-      if (p.v < vMin) vMin = p.v;
-      if (p.v > vMax) vMax = p.v;
-    }
-    if (tMax - tMin < 1) tMin = tMax - 1;
-    if (vMax - vMin < 1e-6) { vMin -= 1; vMax += 1; }
-    const vPad = (vMax - vMin) * 0.08;
-    vMin -= vPad;
-    vMax += vPad;
+    const t = new Date(info.savedAt).toLocaleTimeString('en-GB', { hour12: false });
+    el.textContent = `Saved to localStorage (${fmtBytes(info.bytes)}) at ${t}`;
+  }
 
-    ctx.strokeStyle = borderCol;
-    ctx.lineWidth = 1;
-    ctx.setLineDash([]);
-    ctx.fillStyle = mutedCol;
-    ctx.font = '11px monospace';
-    for (let i = 0; i <= 4; i++) {
-      const y = pad.t + (ph * i) / 4;
-      const val = vMax - ((vMax - vMin) * i) / 4;
-      ctx.beginPath();
-      ctx.moveTo(pad.l, y);
-      ctx.lineTo(W - pad.r, y);
-      ctx.stroke();
-      ctx.fillText(val.toPrecision(5), 6, y + 4);
-    }
+  function persistConfigNow() {
+    if (suppressConfigSave) return null;
+    const res = saveConfigToStorage(collectCurrentConfig());
+    if (res) updateConfigStorageStatus(res);
+    return res;
+  }
 
-    for (const tr of state.plotTraces) {
-      const seriesList = Array.from(tr.series.values()).sort((a, b) => a.nodeId - b.nodeId);
-      for (const s of seriesList) {
-        if (s.points.length < 2) continue;
-        ctx.strokeStyle = tr.color;
-        ctx.lineWidth = 2;
-        ctx.setLineDash(PLOT_DASH_PATTERNS[s.dashIdx % PLOT_DASH_PATTERNS.length]);
-        ctx.beginPath();
-        s.points.forEach((p, i) => {
-          const x = pad.l + ((p.t - tMin) / (tMax - tMin)) * pw;
-          const y = pad.t + (1 - (p.v - vMin) / (vMax - vMin)) * ph;
-          if (i === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
-        });
-        ctx.stroke();
+  scheduleConfigSave = () => {
+    if (suppressConfigSave) return;
+    if (configSaveTimer) clearTimeout(configSaveTimer);
+    configSaveTimer = setTimeout(() => {
+      configSaveTimer = null;
+      persistConfigNow();
+    }, 200);
+  };
+
+  function setActiveTab(tabName) {
+    const btn = document.querySelector(`.tab-btn[data-tab="${tabName}"]`);
+    if (!btn) return;
+    state.activeTab = tabName;
+    document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
+    document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${state.activeTab}`));
+    if (state.activeTab === 'nodes') renderNodes();
+    if (state.activeTab === 'bridge') renderBridge();
+    if (state.activeTab === 'logs') renderLogs();
+    if (state.activeTab === 'capture') renderCapturePanel();
+    if (state.activeTab === 'plotter') {
+      plotter.syncLayout();
+      plotter.drawAll();
+    }
+    if (state.activeTab === 'firmware') renderFirmwarePanel();
+  }
+
+  function setDissectorTab(t) {
+    state.dissectorTab = t === 'encoded' ? 'encoded' : 'decoded';
+    $('disp-decoded').classList.toggle('active', state.dissectorTab === 'decoded');
+    $('disp-encoded').classList.toggle('active', state.dissectorTab === 'encoded');
+    renderDissector();
+  }
+
+  function setInjectorMode(mode) {
+    state.injMode = mode === 'json' ? 'json' : 'form';
+    $('inj-mode-form').classList.toggle('active', state.injMode === 'form');
+    $('inj-mode-json').classList.toggle('active', state.injMode === 'json');
+    $('inj-form-container').style.display = state.injMode === 'form' ? 'flex' : 'none';
+    $('inj-json-editor').style.display = state.injMode === 'json' ? 'block' : 'none';
+    if (state.injMode === 'form') renderInjectorFields();
+    else $('inj-json-editor').value = JSON.stringify(state.injValue, null, 2);
+  }
+
+  function applyConfig(rawCfg, { pushBridge = false } = {}) {
+    const cfg = normalizeConfig(rawCfg);
+    suppressConfigSave = true;
+    try {
+      // Connection
+      if (cfg.connection.bridgeHost) {
+        $('bridge-host').value = cfg.connection.bridgeHost;
       }
+      state.localNodeId = cfg.connection.localNodeId;
+      $('gui-node-id').value = String(state.localNodeId);
+      wasm.setNodeId(state.localNodeId);
+
+      // Bridge
+      cfgNodeModeCombo.setValue(cfg.bridge.node_mode, { silent: true });
+      $('cfg-static-id').value = String(cfg.bridge.static_node_id);
+      $('cfg-pref-id').value = String(cfg.bridge.preferred_node_id);
+      $('cfg-alloc-min').value = String(cfg.bridge.allocator_min_id);
+      $('cfg-alloc-max').value = String(cfg.bridge.allocator_max_id);
+      cfgBitrateCombo.setValue(String(cfg.bridge.can_bitrate), { silent: true });
+      $('meta-mode').textContent = `${cfg.bridge.node_mode} (#${cfg.bridge.static_node_id})`;
+
+      // Monitor
+      const mon = cfg.ui.monitor;
+      state.monView = mon.view;
+      $('view-frames').classList.toggle('active', state.monView === 'frames');
+      $('view-transfers').classList.toggle('active', state.monView === 'transfers');
+      fltDirCombo.setValue(mon.dir, { silent: true });
+      fltKindCombo.setValue(mon.kind, { silent: true });
+      fltNodeCombo.setValue(mon.nodes, { silent: true });
+      if (mon.types.length > 0) {
+        fltTypeCombo.setSelectedValues(mon.types, { silent: true });
+      } else {
+        fltTypeCombo.setValue(mon.typeQuery || '', { silent: true });
+      }
+      $('chk-autoscroll').checked = mon.autoScroll;
+      setDissectorTab(mon.dissectorTab);
+
+      // Logs
+      logNodeCombo.setValue(cfg.ui.logs.nodes, { silent: true });
+      logLevelCombo.setValue(cfg.ui.logs.level, { silent: true });
+      $('log-text-filter').value = cfg.ui.logs.text;
+
+      // Firmware
+      fwTargetCombo.setValue(cfg.ui.firmware.targetNode || '42', { silent: true });
+
+      // Injector
+      const inj = cfg.ui.injector;
+      $('inj-priority').value = String(inj.priority);
+      injSrcCombo.setValue(inj.srcNode, { silent: true });
+      injDstCombo.setValue(inj.dstNode, { silent: true });
+      injFormatCombo.setValue(inj.format, { silent: true });
+      $('inj-tid').value = String(inj.tid);
+      $('inj-rate-hz').value = String(inj.rateHz);
+      if (wasm.resolveType(inj.typeName)) {
+        selectInjectorType(inj.typeName, inj.part, inj.value !== null ? structuredClone(inj.value) : null);
+      } else {
+        selectInjectorType('uavcan.protocol.NodeStatus', 'message');
+      }
+      setInjectorMode(inj.mode);
+
+      // Capture & Replay
+      const cap = cfg.ui.capture;
+      $('chk-cap-auto').checked = cap.autoPersist;
+      capture.autoPersist = cap.autoPersist;
+      const ef = cap.exportFilters;
+      $('exp-start').value = ef.startSec;
+      $('exp-end').value = ef.endSec;
+      expNodeMinCombo.setValue(ef.nodeMin, { silent: true });
+      expNodeMaxCombo.setValue(ef.nodeMax, { silent: true });
+      expNodeListCombo.setValue(ef.nodeList, { silent: true });
+      expNodeMatchCombo.setValue(ef.nodeMatch, { silent: true });
+      expTrafficCombo.setValue(ef.trafficType, { silent: true });
+      if (ef.dtids.length > 0) {
+        expDtidCombo.setSelectedValues(ef.dtids, { silent: true });
+      } else {
+        expDtidCombo.setValue(ef.dtidQuery || '', { silent: true });
+      }
+      repTargetCombo.setValue(cap.replay.target, { silent: true });
+      replay.target = cap.replay.target;
+      repSpeedCombo.setValue(cap.replay.speed, { silent: true });
+      replay.speed = Number(cap.replay.speed);
+      $('rep-loop').checked = cap.replay.loop;
+      replay.loop = cap.replay.loop;
+
+      // Plotter
+      plotter.importConfig(cfg.ui.plotter);
+
+      // Active tab
+      setActiveTab(cfg.ui.activeTab);
+    } finally {
+      suppressConfigSave = false;
     }
-    ctx.setLineDash([]);
-    renderPlotLegend();
+
+    renderMonitor();
+    renderDissector();
+    renderBridge();
+    renderLogs();
+    renderFirmwarePanel();
+    renderCapturePanel();
+
+    if (pushBridge && transport.mode !== 'disconnected') {
+      transport.sendControl({ type: 'set_config', ...cfg.bridge });
+    }
+  }
+
+  function downloadCurrentConfigJson() {
+    const json = serializeConfig(collectCurrentConfig());
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    downloadText(`twai-bridge-config-${stamp}.json`, json, 'application/json');
+    toast('Downloaded UI & bridge configuration (.json)', 'ok');
+  }
+
+  async function importConfigFromFile(file) {
+    try {
+      const text = await file.text();
+      const parsed = parseConfigJson(text);
+      preserveSavedBridgeForm = true;
+      applyConfig(parsed, { pushBridge: true });
+      persistConfigNow();
+      toast(`Loaded configuration from ${file.name}`, 'ok');
+    } catch (err) {
+      toast(`Invalid config file: ${err.message}`, 'err');
+    }
   }
 
   function drawFpsSparkline() {
@@ -1642,8 +1939,12 @@ async function boot() {
   /* ---- Wire Event Listeners ---- */
 
   $('bridge-host').value = defaultBridgeHost();
+  $('bridge-host').addEventListener('change', () => scheduleConfigSave());
 
-  $('btn-connect').addEventListener('click', () => transport.connectWebSocket($('bridge-host').value));
+  $('btn-connect').addEventListener('click', () => {
+    scheduleConfigSave();
+    transport.connectWebSocket($('bridge-host').value);
+  });
   $('btn-demo').addEventListener('click', () => {
     transport.startDemo();
     toast('Demo DroneCAN bus running in WASM (nodes #18, #42, #51)', 'ok');
@@ -1656,24 +1957,40 @@ async function boot() {
     $('gui-node-id').value = String(v);
     wasm.setNodeId(v);
     renderFirmwarePanel();
+    scheduleConfigSave();
+  });
+
+  // Config Export / Import / Reset
+  const cfgFileInput = $('cfg-file-input');
+  $('btn-cfg-export').addEventListener('click', downloadCurrentConfigJson);
+  $('btn-cfg-export-bridge').addEventListener('click', downloadCurrentConfigJson);
+  $('btn-cfg-import').addEventListener('click', () => cfgFileInput.click());
+  $('btn-cfg-import-bridge').addEventListener('click', () => cfgFileInput.click());
+  cfgFileInput.addEventListener('change', async () => {
+    const f = cfgFileInput.files?.[0];
+    cfgFileInput.value = '';
+    if (f) await importConfigFromFile(f);
+  });
+  $('btn-cfg-reset').addEventListener('click', () => {
+    preserveSavedBridgeForm = false;
+    clearConfigStorage();
+    applyConfig(normalizeConfig({ connection: { bridgeHost: defaultBridgeHost() } }));
+    persistConfigNow();
+    toast('Reset UI & bridge configuration to defaults', 'ok');
   });
 
   if (window.matchMedia) {
-    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => drawPlotCanvas());
+    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => plotter.drawAll());
   }
+  window.addEventListener('resize', () => {
+    if (state.activeTab === 'plotter') plotter.syncLayout();
+  });
 
   // Tabs
   document.querySelectorAll('.tab-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
-      state.activeTab = btn.dataset.tab;
-      document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
-      document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${state.activeTab}`));
-      if (state.activeTab === 'nodes') renderNodes();
-      if (state.activeTab === 'bridge') renderBridge();
-      if (state.activeTab === 'logs') renderLogs();
-      if (state.activeTab === 'capture') renderCapturePanel();
-      if (state.activeTab === 'plotter') drawPlotCanvas();
-      if (state.activeTab === 'firmware') renderFirmwarePanel();
+      setActiveTab(btn.dataset.tab);
+      scheduleConfigSave();
     });
   });
 
@@ -1694,21 +2011,21 @@ async function boot() {
     $('view-frames').classList.add('active');
     $('view-transfers').classList.remove('active');
     renderMonitor();
+    scheduleConfigSave();
   });
   $('view-transfers').addEventListener('click', () => {
     state.monView = 'transfers';
     $('view-transfers').classList.add('active');
     $('view-frames').classList.remove('active');
     renderMonitor();
-  });
-  ['flt-dir', 'flt-kind'].forEach((id) => {
-    $(id).addEventListener('change', renderMonitor);
+    scheduleConfigSave();
   });
 
   $('chk-autoscroll').addEventListener('change', () => {
     if ($('chk-autoscroll').checked) {
       scrollMonitorToBottom();
     }
+    scheduleConfigSave();
   });
 
   $('mon-table-wrap').addEventListener('scroll', () => {
@@ -1744,14 +2061,8 @@ async function boot() {
     }
   });
 
-  const setDissectorTab = (t) => {
-    state.dissectorTab = t;
-    $('disp-decoded').classList.toggle('active', t === 'decoded');
-    $('disp-encoded').classList.toggle('active', t === 'encoded');
-    renderDissector();
-  };
-  $('disp-decoded').addEventListener('click', () => setDissectorTab('decoded'));
-  $('disp-encoded').addEventListener('click', () => setDissectorTab('encoded'));
+  $('disp-decoded').addEventListener('click', () => { setDissectorTab('decoded'); scheduleConfigSave(); });
+  $('disp-encoded').addEventListener('click', () => { setDissectorTab('encoded'); scheduleConfigSave(); });
 
   // Nodes controls
   $('nodes-tbody').addEventListener('click', async (ev) => {
@@ -1811,30 +2122,42 @@ async function boot() {
     if (!btn || state.selectedNodeId === null) return;
     const name = btn.dataset.paramSend;
     const type = btn.dataset.paramType;
-    const inp = $('params-tbody').querySelector(`[data-param-in="${CSS.escape(name)}"]`);
-    if (!inp) return;
-    const res = await proto.setParam(state.selectedNodeId, name, type, inp.value);
+    let val;
+    if (type === 'boolean' && state.paramCombos.has(name)) {
+      val = state.paramCombos.get(name).getValue();
+    } else {
+      const inp = $('params-tbody').querySelector(`[data-param-in="${CSS.escape(name)}"]`);
+      if (!inp) return;
+      val = inp.value;
+    }
+    const res = await proto.setParam(state.selectedNodeId, name, type, val);
     toast(res ? `Set ${name} = ${res.value}` : `Failed to set ${name}`, res ? 'ok' : 'err');
   });
 
   // Bridge controls
+  ['cfg-static-id', 'cfg-pref-id', 'cfg-alloc-min', 'cfg-alloc-max'].forEach((id) => {
+    $(id).addEventListener('change', () => { preserveSavedBridgeForm = true; scheduleConfigSave(); });
+  });
   $('btn-apply-cfg').addEventListener('click', () => {
     const cfg = {
       type: 'set_config',
-      node_mode: $('cfg-node-mode').value,
+      node_mode: cfgNodeModeCombo.getValue() || 'allocator',
       static_node_id: Number($('cfg-static-id').value) || 127,
       preferred_node_id: Number($('cfg-pref-id').value) || 0,
       allocator_min_id: Number($('cfg-alloc-min').value) || 1,
       allocator_max_id: Number($('cfg-alloc-max').value) || 125,
-      can_bitrate: Number($('cfg-bitrate').value) || 1000000,
+      can_bitrate: Number(cfgBitrateCombo.getValue()) || 1000000,
     };
+    persistConfigNow();
     const sent = transport.sendControl(cfg);
-    toast(sent ? `Applied bridge config (${cfg.node_mode})` : 'Connect to bridge or Demo Bus to apply config', sent ? 'ok' : 'err');
+    toast(sent ? `Applied bridge config (${cfg.node_mode})` : 'Saved bridge config to localStorage (connect to apply to hardware)', sent ? 'ok' : 'info');
   });
 
   // Log Messages controls
-  $('log-level-filter').addEventListener('change', renderLogs);
-  $('log-text-filter').addEventListener('input', renderLogs);
+  $('log-text-filter').addEventListener('input', () => {
+    renderLogs();
+    scheduleConfigSave();
+  });
   $('btn-log-clear').addEventListener('click', () => {
     proto.logs = [];
     renderLogs();
@@ -1867,37 +2190,23 @@ async function boot() {
   initInjectorPresets();
   selectInjectorType(state.injTypeName, state.injPart, state.injValue);
 
-  $('inj-part').addEventListener('change', () => {
-    state.injPart = $('inj-part').value;
-    injDstCombo.setDisabled(state.injPart === 'message');
-    state.injValue = wasm.buildDefaultValue(state.injTypeName, state.injPart);
-    renderInjectorFields();
-    updateInjectorPreview();
-  });
-  ['inj-priority', 'inj-format', 'inj-tid'].forEach((id) => {
-    $(id).addEventListener('change', updateInjectorPreview);
-    $(id).addEventListener('input', updateInjectorPreview);
+  ['inj-priority', 'inj-tid', 'inj-rate-hz'].forEach((id) => {
+    $(id).addEventListener('change', () => { updateInjectorPreview(); scheduleConfigSave(); });
+    $(id).addEventListener('input', () => { updateInjectorPreview(); scheduleConfigSave(); });
   });
   $('inj-mode-form').addEventListener('click', () => {
-    state.injMode = 'form';
-    $('inj-mode-form').classList.add('active');
-    $('inj-mode-json').classList.remove('active');
-    $('inj-form-container').style.display = 'flex';
-    $('inj-json-editor').style.display = 'none';
-    renderInjectorFields();
+    setInjectorMode('form');
+    scheduleConfigSave();
   });
   $('inj-mode-json').addEventListener('click', () => {
-    state.injMode = 'json';
-    $('inj-mode-json').classList.add('active');
-    $('inj-mode-form').classList.remove('active');
-    $('inj-form-container').style.display = 'none';
-    $('inj-json-editor').style.display = 'block';
-    $('inj-json-editor').value = JSON.stringify(state.injValue, null, 2);
+    setInjectorMode('json');
+    scheduleConfigSave();
   });
   $('inj-json-editor').addEventListener('input', () => {
     try {
       state.injValue = JSON.parse($('inj-json-editor').value);
       updateInjectorPreview();
+      scheduleConfigSave();
     } catch (err) {
       $('inj-preview-badge').textContent = 'JSON ERR';
       $('inj-wire-preview').textContent = err.message;
@@ -1907,6 +2216,7 @@ async function boot() {
     state.injValue = wasm.buildDefaultValue(state.injTypeName, state.injPart);
     renderInjectorFields();
     updateInjectorPreview();
+    scheduleConfigSave();
   });
   $('btn-inj-send').addEventListener('click', () => {
     if (transmitInjectorOnce()) {
@@ -1919,7 +2229,7 @@ async function boot() {
       typeName: state.injTypeName,
       part: state.injPart,
       value: structuredClone(state.injValue),
-      canfd: $('inj-format').value === 'fd',
+      canfd: injFormatCombo.getValue() === 'fd',
       srcNodeId: (parseInt(injSrcCombo.getValue(), 10) || 0) & 0x7F,
       dstNodeId: (parseInt(injDstCombo.getValue(), 10) || 0) & 0x7F,
       priority: Number($('inj-priority').value) & 0x1F,
@@ -1993,10 +2303,11 @@ async function boot() {
   });
   $('chk-cap-auto').addEventListener('change', () => {
     capture.autoPersist = $('chk-cap-auto').checked;
+    scheduleConfigSave();
   });
-  ['exp-start', 'exp-end', 'exp-node-match', 'exp-traffic'].forEach((id) => {
-    $(id).addEventListener('input', renderCapturePanel);
-    $(id).addEventListener('change', renderCapturePanel);
+  ['exp-start', 'exp-end'].forEach((id) => {
+    $(id).addEventListener('input', () => { renderCapturePanel(); scheduleConfigSave(); });
+    $(id).addEventListener('change', () => { renderCapturePanel(); scheduleConfigSave(); });
   });
   $('btn-exp-ndjson').addEventListener('click', () => {
     const filters = getExportFilters();
@@ -2046,9 +2357,10 @@ async function boot() {
     loadReplayVector(matched, { format: 'twai-bridge-capture-v1', source: 'localStorage' }, 'Captured buffer');
     toast(`Loaded ${matched.length} frames into Replay deck`, 'ok');
   });
-  $('rep-target').addEventListener('change', () => { replay.target = $('rep-target').value; });
-  $('rep-speed').addEventListener('change', () => { replay.speed = Number($('rep-speed').value); });
-  $('rep-loop').addEventListener('change', () => { replay.loop = $('rep-loop').checked; });
+  $('rep-loop').addEventListener('change', () => {
+    replay.loop = $('rep-loop').checked;
+    scheduleConfigSave();
+  });
   $('rep-scrub').addEventListener('input', () => replay.seek(Number($('rep-scrub').value)));
   $('btn-rep-play').addEventListener('click', () => replay.play());
   $('btn-rep-pause').addEventListener('click', () => replay.pause());
@@ -2056,32 +2368,19 @@ async function boot() {
   $('btn-rep-stop').addEventListener('click', () => replay.stop());
 
   // Plotter controls
-  $('btn-plot-add').addEventListener('click', () => {
-    if (addPlotTrace(plotNodeCombo.getValue(), plotTypeCombo.getValue(), plotFieldCombo.getValue())) {
-      drawPlotCanvas();
+  $('btn-plot-add-chart').addEventListener('click', () => {
+    const chart = plotter.addChart();
+    if (state.activeTab === 'plotter') {
+      plotter.syncChartLayout(chart);
     }
   });
   $('btn-plot-pause').addEventListener('click', () => {
     state.plotPaused = !state.plotPaused;
+    plotter.setPaused(state.plotPaused);
     $('btn-plot-pause').textContent = state.plotPaused ? 'Resume' : 'Pause';
   });
   $('btn-plot-clear').addEventListener('click', () => {
-    for (const tr of state.plotTraces) {
-      for (const s of tr.series.values()) {
-        s.points = [];
-        s.lastVal = null;
-      }
-    }
-    renderPlotLegend();
-    drawPlotCanvas();
-  });
-  $('plot-legend').addEventListener('click', (ev) => {
-    const btn = ev.target.closest('button[data-rm-trace]');
-    if (!btn) return;
-    const id = Number(btn.dataset.rmTrace);
-    state.plotTraces = state.plotTraces.filter((t) => t.id !== id);
-    renderPlotLegend();
-    drawPlotCanvas();
+    plotter.clearAllData();
   });
 
   /* ---- Periodic UI Refresh, WASM Tick & LocalStorage Flush ---- */
@@ -2125,7 +2424,7 @@ async function boot() {
     }
     if (state.dirtyPlot && state.activeTab === 'plotter') {
       state.dirtyPlot = false;
-      drawPlotCanvas();
+      plotter.drawAll();
     }
   }, 150);
 
@@ -2141,32 +2440,44 @@ async function boot() {
 
   window.addEventListener('beforeunload', () => {
     capture.persist('sfwa');
+    persistConfigNow();
   });
 
-  // Initial renders
-  renderMonitor();
-  renderNodes();
-  renderBridge();
-  renderLogs();
-  renderFirmwarePanel();
-  renderCapturePanel();
-  renderPlotLegend();
+  // Restore saved UI & bridge configuration from localStorage (or initialize & persist defaults)
+  const savedConfig = loadConfigFromStorage();
+  if (savedConfig) {
+    preserveSavedBridgeForm = true;
+    applyConfig(savedConfig);
+    updateConfigStorageStatus({ bytes: JSON.stringify(savedConfig).length, savedAt: savedConfig.savedAt });
+  } else {
+    plotter.addChart(null, { silent: true });
+    renderMonitor();
+    renderNodes();
+    renderBridge();
+    renderLogs();
+    renderFirmwarePanel();
+    renderCapturePanel();
+    persistConfigNow();
+  }
   drawFpsSparkline();
 
   const params = new URLSearchParams(window.location.search);
   if (params.get('demo') === '1') {
     transport.startDemo();
   } else if (/^https?:$/.test(window.location.protocol)) {
-    transport.connectWebSocket(defaultBridgeHost());
+    transport.connectWebSocket($('bridge-host').value || defaultBridgeHost());
   }
 
   window.__TWAI_APP__ = {
-    wasm, state, proto, capture, replay, transport,
+    wasm, state, proto, capture, replay, transport, plotter,
+    collectCurrentConfig, applyConfig, persistConfigNow,
     combos: {
-      fltNodeCombo, fltTypeCombo, logNodeCombo, fwTargetCombo,
-      injTypeCombo, injSrcCombo, injDstCombo,
-      expNodeMinCombo, expNodeMaxCombo, expNodeListCombo, expDtidCombo,
-      plotNodeCombo, plotTypeCombo, plotFieldCombo,
+      fltDirCombo, fltKindCombo, fltNodeCombo, fltTypeCombo,
+      cfgNodeModeCombo, cfgBitrateCombo,
+      logNodeCombo, logLevelCombo, fwTargetCombo,
+      injTypeCombo, injPartCombo, injSrcCombo, injDstCombo, injFormatCombo,
+      expNodeMinCombo, expNodeMaxCombo, expNodeListCombo, expNodeMatchCombo, expTrafficCombo, expDtidCombo,
+      repTargetCombo, repSpeedCombo,
     },
   };
 }

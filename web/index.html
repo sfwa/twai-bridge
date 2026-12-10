@@ -34,6 +34,13 @@
         <span class="muted" style="font-size:11.5px">GUI Node</span>
         <input type="number" id="gui-node-id" class="mono" min="0" max="127" value="127" style="width:60px" title="Local GUI DroneCAN node ID (0 = passive anonymous)">
       </div>
+
+      <div class="conn-group">
+        <span class="muted" style="font-size:11.5px">Config</span>
+        <button class="btn btn-sm" id="btn-cfg-export" title="Download current UI and bridge configuration as JSON">Export</button>
+        <button class="btn btn-sm" id="btn-cfg-import" title="Load UI and bridge configuration from a JSON file">Import</button>
+        <input type="file" id="cfg-file-input" style="display:none" accept=".json,application/json">
+      </div>
     </div>
   </header>
 
@@ -63,28 +70,18 @@
   <!-- ==================== TAB 1: BUS MONITOR ==================== -->
   <section class="tab-panel active" id="tab-monitor">
     <div class="toolbar">
-      <button class="btn btn-sm" id="btn-mon-pause">Pause</button>
-      <button class="btn btn-sm" id="btn-mon-clear">Clear View</button>
       <div class="seg">
         <button id="view-frames" class="active">CAN Frames</button>
         <button id="view-transfers">Transfers</button>
       </div>
-      <label>Dir
-        <select id="flt-dir">
-          <option value="all">All</option>
-          <option value="rx">RX</option>
-          <option value="tx">TX</option>
-        </select>
-      </label>
-      <label>Kind
-        <select id="flt-kind">
-          <option value="all">All</option>
-          <option value="message">Messages</option>
-          <option value="request">Svc Requests</option>
-          <option value="response">Svc Responses</option>
-          <option value="anonymous">Anonymous</option>
-        </select>
-      </label>
+      <div class="toolbar-field">
+        <span>Dir</span>
+        <div id="flt-dir-combo" style="width:76px"></div>
+      </div>
+      <div class="toolbar-field">
+        <span>Kind</span>
+        <div id="flt-kind-combo" style="width:142px"></div>
+      </div>
       <div class="toolbar-field">
         <span>Node</span>
         <div id="flt-node-combo" style="width:140px"></div>
@@ -94,6 +91,10 @@
         <div id="flt-type-combo" style="width:210px"></div>
       </div>
       <label><input type="checkbox" id="chk-autoscroll" checked> Auto-scroll</label>
+      <div class="toolbar-actions-right">
+        <button class="btn btn-sm" id="btn-mon-pause">Pause</button>
+        <button class="btn btn-sm" id="btn-mon-clear">Clear Data</button>
+      </div>
     </div>
 
     <div class="stack">
@@ -179,61 +180,68 @@
 
   <!-- ==================== TAB 3: BRIDGE ==================== -->
   <section class="tab-panel" id="tab-bridge">
-    <div class="grid-2">
-      <div class="card">
-        <div class="card-head">
-          <h3 class="card-title">Bridge Device &amp; Node ID Allocation</h3>
-          <span class="pill pill-accent" id="bridge-hw-pill">ESP32-C3</span>
-        </div>
-        <div class="form-grid">
-          <div class="field-group">
-            <label for="cfg-node-mode">Bridge DroneCAN Role</label>
-            <select id="cfg-node-mode">
-              <option value="allocator">Node ID Allocator (Server)</option>
-              <option value="static">Static Node ID</option>
-              <option value="dynamic">Dynamic Allocation Client</option>
-            </select>
+    <div class="stack">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <h3 class="card-title">Bridge Device &amp; Node ID Allocation</h3>
+            <span class="pill pill-accent" id="bridge-hw-pill">ESP32-C3</span>
           </div>
-          <div class="field-group">
-            <label for="cfg-static-id">Static / Allocator Node ID</label>
-            <input type="number" id="cfg-static-id" class="mono" min="1" max="127" value="127">
-          </div>
-          <div class="field-group">
-            <label for="cfg-pref-id">Dynamic Preferred ID (0=any)</label>
-            <input type="number" id="cfg-pref-id" class="mono" min="0" max="125" value="0">
-          </div>
-          <div class="field-group">
-            <label>Allocator Pool (Min – Max)</label>
-            <div style="display:flex;gap:4px">
-              <input type="number" id="cfg-alloc-min" class="mono" min="1" max="125" value="1" style="width:50%">
-              <input type="number" id="cfg-alloc-max" class="mono" min="1" max="125" value="125" style="width:50%">
+          <div class="form-grid">
+            <div class="field-group">
+              <label>Bridge DroneCAN Role</label>
+              <div id="cfg-node-mode-combo"></div>
+            </div>
+            <div class="field-group">
+              <label for="cfg-static-id">Static / Allocator Node ID</label>
+              <input type="number" id="cfg-static-id" class="mono" min="1" max="127" value="127">
+            </div>
+            <div class="field-group">
+              <label for="cfg-pref-id">Dynamic Preferred ID (0=any)</label>
+              <input type="number" id="cfg-pref-id" class="mono" min="0" max="125" value="0">
+            </div>
+            <div class="field-group">
+              <label>Allocator Pool (Min – Max)</label>
+              <div style="display:flex;gap:4px">
+                <input type="number" id="cfg-alloc-min" class="mono" min="1" max="125" value="1" style="width:50%">
+                <input type="number" id="cfg-alloc-max" class="mono" min="1" max="125" value="125" style="width:50%">
+              </div>
+            </div>
+            <div class="field-group">
+              <label>TWAI Bitrate (bit/s)</label>
+              <div id="cfg-bitrate-combo"></div>
+            </div>
+            <div class="field-group" style="justify-content:flex-end">
+              <button class="btn btn-primary" id="btn-apply-cfg">Apply Bridge Config</button>
             </div>
           </div>
-          <div class="field-group">
-            <label for="cfg-bitrate">TWAI Bitrate (bit/s)</label>
-            <select id="cfg-bitrate" class="mono">
-              <option value="1000000">1000000 (1 Mbps)</option>
-              <option value="500000">500000 (500 kbps)</option>
-              <option value="250000">250000 (250 kbps)</option>
-              <option value="125000">125000 (125 kbps)</option>
-            </select>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3 class="card-title">Dynamic Node ID Allocation Table</h3>
+            <span class="muted" style="font-size:12px">uavcan.protocol.dynamic_node_id.Allocation</span>
           </div>
-          <div class="field-group" style="justify-content:flex-end">
-            <button class="btn btn-primary" id="btn-apply-cfg">Apply Bridge Config</button>
+          <div class="table-wrap" style="max-height:320px">
+            <table class="data-table">
+              <thead><tr><th>Node ID</th><th>16-byte Hardware Unique ID</th></tr></thead>
+              <tbody id="alloc-tbody"></tbody>
+            </table>
           </div>
         </div>
       </div>
 
       <div class="card">
-        <div class="card-head">
-          <h3 class="card-title">Dynamic Node ID Allocation Table</h3>
-          <span class="muted" style="font-size:12px">uavcan.protocol.dynamic_node_id.Allocation</span>
-        </div>
-        <div class="table-wrap" style="max-height:320px">
-          <table class="data-table">
-            <thead><tr><th>Node ID</th><th>16-byte Hardware Unique ID</th></tr></thead>
-            <tbody id="alloc-tbody"></tbody>
-          </table>
+        <div class="card-head" style="margin-bottom:0">
+          <div>
+            <h3 class="card-title">UI &amp; Bridge Configuration</h3>
+            <span class="muted" style="font-size:12px" id="cfg-storage-status">Automatically saved to localStorage</span>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <button class="btn btn-primary btn-sm" id="btn-cfg-export-bridge">Download Config (.json)</button>
+            <button class="btn btn-sm" id="btn-cfg-import-bridge">Load Config (.json)</button>
+            <button class="btn btn-sm btn-danger" id="btn-cfg-reset">Reset Defaults</button>
+          </div>
         </div>
       </div>
     </div>
@@ -249,14 +257,10 @@
             <span>Node</span>
             <div id="log-node-combo" style="width:140px"></div>
           </div>
-          <label>Level
-            <select id="log-level-filter">
-              <option value="0">All levels</option>
-              <option value="1">INFO+</option>
-              <option value="2">WARNING+</option>
-              <option value="3">ERROR only</option>
-            </select>
-          </label>
+          <div class="toolbar-field">
+            <span>Level</span>
+            <div id="log-level-combo" style="width:128px"></div>
+          </div>
           <input type="text" id="log-text-filter" class="mono" placeholder="Filter source/text…" style="width:180px">
           <button class="btn btn-sm" id="btn-log-clear">Clear</button>
         </div>
@@ -338,12 +342,8 @@
             <div id="inj-type-combo"></div>
           </div>
           <div class="field-group">
-            <label for="inj-part">Transfer Kind</label>
-            <select id="inj-part">
-              <option value="message">Broadcast Message</option>
-              <option value="request">Service Request</option>
-              <option value="response">Service Response</option>
-            </select>
+            <label>Transfer Kind</label>
+            <div id="inj-part-combo"></div>
           </div>
           <div class="field-group">
             <label for="inj-priority">Priority (0–31)</label>
@@ -358,11 +358,8 @@
             <div id="inj-dst-combo"></div>
           </div>
           <div class="field-group">
-            <label for="inj-format">Frame Format</label>
-            <select id="inj-format">
-              <option value="classic">Classic CAN (TAO on)</option>
-              <option value="fd">CAN FD (TAO off)</option>
-            </select>
+            <label>Frame Format</label>
+            <div id="inj-format-combo"></div>
           </div>
           <div class="field-group">
             <label for="inj-tid">Transfer ID (-1 = auto)</label>
@@ -464,22 +461,12 @@
             <div id="exp-node-list-combo"></div>
           </div>
           <div class="field-group">
-            <label for="exp-node-match">Node Match</label>
-            <select id="exp-node-match">
-              <option value="either">Source or Destination</option>
-              <option value="src">Source Only</option>
-              <option value="dst">Destination Only</option>
-            </select>
+            <label>Node Match</label>
+            <div id="exp-node-match-combo"></div>
           </div>
           <div class="field-group">
-            <label for="exp-traffic">Traffic Type</label>
-            <select id="exp-traffic">
-              <option value="all">All Traffic</option>
-              <option value="message">Broadcast Messages</option>
-              <option value="request">Service Requests</option>
-              <option value="response">Service Responses</option>
-              <option value="anonymous">Anonymous Messages</option>
-            </select>
+            <label>Traffic Type</label>
+            <div id="exp-traffic-combo"></div>
           </div>
           <div class="field-group" style="grid-column:span 2">
             <label>Data Type / DTID Filter</label>
@@ -514,22 +501,12 @@
 
         <div class="form-grid">
           <div class="field-group">
-            <label for="rep-target">Replay Destination</label>
-            <select id="rep-target">
-              <option value="local">Local Sniffer Playback (Offline Safe)</option>
-              <option value="tx">Inject onto Bridge Bus (TX)</option>
-            </select>
+            <label>Replay Destination</label>
+            <div id="rep-target-combo"></div>
           </div>
           <div class="field-group">
-            <label for="rep-speed">Playback Speed</label>
-            <select id="rep-speed" class="mono">
-              <option value="0.25">0.25×</option>
-              <option value="0.5">0.5×</option>
-              <option value="1" selected>1.0× (Real-time)</option>
-              <option value="2">2.0×</option>
-              <option value="5">5.0×</option>
-              <option value="0">Burst (Max speed)</option>
-            </select>
+            <label>Playback Speed</label>
+            <div id="rep-speed-combo"></div>
           </div>
           <div class="field-group" style="justify-content:flex-end">
             <label><input type="checkbox" id="rep-loop"> Loop playback</label>
@@ -562,33 +539,18 @@
 
   <!-- ==================== TAB 8: PLOTTER ==================== -->
   <section class="tab-panel" id="tab-plotter">
-    <div class="card stack">
-      <div class="card-head" style="margin-bottom:0">
-        <h3 class="card-title">Real-Time Signal Plotter</h3>
-        <div style="display:flex;gap:6px;flex-wrap:wrap">
-          <button class="btn btn-sm" id="btn-plot-pause">Pause</button>
-          <button class="btn btn-sm" id="btn-plot-clear">Clear Data</button>
+    <div class="stack">
+      <div class="card">
+        <div class="card-head" style="margin-bottom:0">
+          <h3 class="card-title">Real-Time Signal Plotter</h3>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button class="btn btn-primary btn-sm" id="btn-plot-add-chart">+ Add Chart</button>
+            <button class="btn btn-sm" id="btn-plot-pause">Pause</button>
+            <button class="btn btn-sm" id="btn-plot-clear">Clear Data</button>
+          </div>
         </div>
       </div>
-
-      <div class="toolbar" style="margin-bottom:0">
-        <div class="toolbar-field">
-          <span>Nodes</span>
-          <div id="plot-node-combo" style="width:165px"></div>
-        </div>
-        <div class="toolbar-field">
-          <span>Type</span>
-          <div id="plot-type-combo" style="width:270px"></div>
-        </div>
-        <div class="toolbar-field">
-          <span>Field Path</span>
-          <div id="plot-field-combo" style="width:230px"></div>
-        </div>
-        <button class="btn btn-primary btn-sm" id="btn-plot-add">Add Trace</button>
-      </div>
-
-      <div id="plot-legend" style="display:flex;gap:8px;flex-wrap:wrap"></div>
-      <canvas id="plot-canvas" class="plot-canvas" width="1200" height="380"></canvas>
+      <div id="plot-charts-container" class="stack"></div>
     </div>
   </section>
 

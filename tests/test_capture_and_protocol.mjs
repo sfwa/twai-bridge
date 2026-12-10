@@ -17,6 +17,19 @@ import {
   listNumericFieldPaths,
 } from '../web/combobox.js';
 import {
+  CONFIG_FORMAT,
+  clearConfigStorage,
+  loadConfigFromStorage,
+  parseConfigJson,
+  saveConfigToStorage,
+  serializeConfig,
+} from '../web/config_store.js';
+import {
+  extractNumericField,
+  formatAxisTick,
+  resolveAxisRange,
+} from '../web/plotter.js';
+import {
   DemoBusSimulator,
   DroneCanProtocolManager,
 } from '../web/protocol.js';
@@ -226,10 +239,99 @@ await test('combobox helpers enumerate valid DSDL numeric field paths and comput
   assert.deepEqual(Array.from(afterUnshift), ['51']);
 });
 
-await test('bundled dist/index.html inline JS parses cleanly and embeds valid WASM archive', async () => {
+await test('plotter axis scale resolution supports auto, fixed, rolling negative time windows, and nested fields', () => {
+  assert.equal(extractNumericField({ a: { b: [10, 25.5] } }, 'a.b.1'), 25.5);
+  assert.equal(extractNumericField({ flag: true }, 'flag'), 1);
+  assert.equal(extractNumericField({ flag: false }, 'flag'), 0);
+  assert.equal(extractNumericField({ a: 1 }, 'missing.path'), undefined);
+
+  const autoY = resolveAxisRange([10, 20], { mode: 'auto' });
+  assert.equal(autoY.fixed, false);
+  assert.ok(autoY.min < 10 && autoY.max > 20);
+
+  const fixedY = resolveAxisRange([10, 20], { mode: 'fixed', min: -5, max: 50 });
+  assert.equal(fixedY.fixed, true);
+  assert.equal(fixedY.min, -5);
+  assert.equal(fixedY.max, 50);
+
+  // Invalid fixed range (min >= max) falls back to auto
+  const invalidFixed = resolveAxisRange([10, 20], { mode: 'fixed', min: 30, max: 10 });
+  assert.equal(invalidFixed.fixed, false);
+
+  // Rolling time window [-10, 0] anchored at latest timestamp 42.5s
+  const rollingT = resolveAxisRange([10, 42.5], { mode: 'fixed', min: -10, max: 0 }, { isTime: true });
+  assert.equal(rollingT.fixed, true);
+  assert.equal(rollingT.rolling, true);
+  assert.equal(rollingT.min, 32.5);
+  assert.equal(rollingT.max, 42.5);
+
+  assert.equal(formatAxisTick(0), '0');
+  assert.equal(formatAxisTick(12.345), '12.345');
+});
+
+await test('config_store persists UI and bridge configuration to localStorage and round-trips JSON export/import', () => {
+  const storage = new MemoryStorage();
+  const sample = {
+    connection: { bridgeHost: '192.168.4.1', localNodeId: 120 },
+    bridge: {
+      node_mode: 'static',
+      static_node_id: 99,
+      preferred_node_id: 12,
+      allocator_min_id: 10,
+      allocator_max_id: 110,
+      can_bitrate: 500000,
+    },
+    ui: {
+      activeTab: 'plotter',
+      monitor: { view: 'transfers', dir: 'rx', kind: 'message', nodes: '18,42', types: ['uavcan.protocol.NodeStatus'], autoScroll: false },
+      logs: { nodes: '42', level: '2', text: 'pitot' },
+      plotter: {
+        charts: [
+          {
+            title: 'Airspeed XY',
+            xAxis: { mode: 'field', typeName: 'uavcan.equipment.air_data.RawAirData', fieldPath: 'static_pressure' },
+            xScale: { mode: 'fixed', min: 95000, max: 105000 },
+            yScale: { mode: 'fixed', min: -50, max: 400 },
+            draft: { nodeSpec: '42', typeName: 'uavcan.equipment.air_data.RawAirData', fields: ['differential_pressure', 'static_air_temperature'] },
+            traces: [
+              { nodeSpec: '42', typeName: 'uavcan.equipment.air_data.RawAirData', fieldPath: 'differential_pressure', color: '#FF8000' },
+            ],
+          },
+        ],
+      },
+    },
+  };
+
+  const saved = saveConfigToStorage(sample, storage);
+  assert.ok(saved && saved.bytes > 0);
+  const loaded = loadConfigFromStorage(storage);
+  assert.equal(loaded.format, CONFIG_FORMAT);
+  assert.equal(loaded.connection.bridgeHost, '192.168.4.1');
+  assert.equal(loaded.connection.localNodeId, 120);
+  assert.equal(loaded.bridge.node_mode, 'static');
+  assert.equal(loaded.bridge.can_bitrate, 500000);
+  assert.equal(loaded.ui.activeTab, 'plotter');
+  assert.equal(loaded.ui.monitor.autoScroll, false);
+  assert.equal(loaded.ui.plotter.charts.length, 1);
+  assert.equal(loaded.ui.plotter.charts[0].xAxis.mode, 'field');
+  assert.deepEqual(loaded.ui.plotter.charts[0].xScale, { mode: 'fixed', min: 95000, max: 105000 });
+  assert.deepEqual(loaded.ui.plotter.charts[0].draft.fields, ['differential_pressure', 'static_air_temperature']);
+
+  const jsonText = serializeConfig(loaded);
+  const reparsed = parseConfigJson(jsonText);
+  assert.deepEqual(reparsed.bridge, loaded.bridge);
+  assert.deepEqual(reparsed.ui.plotter.charts, loaded.ui.plotter.charts);
+
+  assert.throws(() => parseConfigJson('{"format":"twai-bridge-capture-v1"}'), /Unsupported config format/);
+  clearConfigStorage(storage);
+  assert.equal(loadConfigFromStorage(storage), null);
+});
+
+await test('bundled dist/index.html inline JS parses cleanly, has zero native selects, and embeds valid WASM archive', async () => {
   const html = fs.readFileSync(path.join(ROOT, 'dist', 'index.html'), 'utf8');
   assert.ok(html.includes('window.__TWAI_WASM_B64__='));
   assert.ok(html.includes('#FF8000'));
+  assert.ok(!/<select[\s>]/i.test(html), 'bundled HTML should not contain raw native <select> elements');
   const m = html.match(/<script>([\s\S]*)<\/script>/);
   assert.ok(m, 'inline <script> block must exist');
   // Parse-check the bundled JS with Node's V8 compiler (does not execute DOM code).

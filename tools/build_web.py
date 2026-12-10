@@ -28,6 +28,8 @@ MODULE_ORDER = (
     "protocol.js",
     "transport.js",
     "combobox.js",
+    "plotter.js",
+    "config_store.js",
     "app.js",
 )
 
