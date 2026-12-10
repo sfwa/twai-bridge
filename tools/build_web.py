@@ -12,6 +12,8 @@ import argparse
 import base64
 import gzip
 import hashlib
+import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -93,12 +95,43 @@ def format_web_assets_header(gz_bytes: bytes, etag: str, raw_len: int, wasm_len:
     return "\n".join(lines)
 
 
+def detect_build_meta(version_override: str | None = None) -> dict[str, str]:
+    version = version_override or os.environ.get("TWAI_VERSION")
+    if not version:
+        try:
+            tag = subprocess.check_output(
+                ["git", "-C", str(ROOT), "describe", "--tags", "--abbrev=0"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+            ).strip()
+            if tag:
+                version = tag
+        except Exception:
+            version = None
+    if not version:
+        version = "v0.1.0"
+
+    dsdl_commit = "a63c1cb6dc49d3950797f4eb61661f8f9677c0c2"
+    prov = ROOT / "third_party" / "PROVENANCE.md"
+    if prov.is_file():
+        m = re.search(r"`dsdl/`\s*\|\s*`[^`]+`\s*\|\s*`([0-9a-fA-F]{7,40})`", prov.read_text(encoding="utf-8"))
+        if m:
+            dsdl_commit = m.group(1)
+
+    return {
+        "version": version,
+        "dsdl_commit": dsdl_commit,
+        "dsdl_short": dsdl_commit[:7],
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-dir", type=Path, default=ROOT / "build")
     parser.add_argument("--dist-dir", type=Path, default=ROOT / "dist")
     parser.add_argument("--skip-wasm", action="store_true", help="Reuse existing build/twai_bridge.wasm")
     parser.add_argument("--extra-dsdl", type=Path, action="append", default=[])
+    parser.add_argument("--version", default=None, help="Release version tag embedded in footer (default: git tag or v0.1.0)")
     args = parser.parse_args()
 
     if not args.skip_wasm:
@@ -130,11 +163,14 @@ def main() -> int:
     if css_subs != 1:
         raise SystemExit("Could not locate <link rel=\"stylesheet\" href=\"./style.css\"> in web/index.html")
 
-    # Inline WASM archive + DSDL constants + bundled JS
+    build_meta = detect_build_meta(args.version)
+
+    # Inline WASM archive + DSDL constants + build metadata + bundled JS
     inline_script = (
         "<script>"
         f'window.__TWAI_WASM_B64__="{wasm_b64}";'
-        f"window.__TWAI_CONSTANTS__={escape_script_inline(consts_json)};\n"
+        f"window.__TWAI_CONSTANTS__={escape_script_inline(consts_json)};"
+        f"window.__TWAI_BUILD__={json.dumps(build_meta, separators=(',', ':'))};\n"
         f"{escape_script_inline(js_bundle)}"
         "</script>"
     )

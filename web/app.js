@@ -169,7 +169,25 @@ async function boot() {
   const { wasmBytes, constants } = await loadWasmAndConstants();
   const wasm = await DroneCanWasm.fromBytes(wasmBytes, constants);
 
-  $('foot-stats').textContent = `${wasm.schema.types.length} DSDL types · sfwa-dronecan`;
+  const buildMeta = (typeof window !== 'undefined' && window.__TWAI_BUILD__) || {
+    version: 'v0.1.0',
+    dsdl_commit: 'a63c1cb6dc49d3950797f4eb61661f8f9677c0c2',
+    dsdl_short: 'a63c1cb',
+  };
+  const footVer = $('foot-version');
+  if (footVer) {
+    footVer.textContent = buildMeta.version;
+    footVer.href = `https://github.com/sfwa/twai-bridge/releases/tag/${encodeURIComponent(buildMeta.version)}`;
+  }
+  const footDsdl = $('foot-dsdl');
+  if (footDsdl) {
+    footDsdl.textContent = `DSDL ${buildMeta.dsdl_short || buildMeta.dsdl_commit.slice(0, 7)}`;
+    footDsdl.href = `https://github.com/sfwa/DroneCAN-DSDL/commit/${encodeURIComponent(buildMeta.dsdl_commit)}`;
+  }
+  const footTypes = $('foot-types');
+  if (footTypes) {
+    footTypes.textContent = `${wasm.schema.types.length} DSDL types`;
+  }
 
   const state = {
     localNodeId: 127,
@@ -180,6 +198,7 @@ async function boot() {
     dissectorTab: 'decoded', // 'decoded' | 'encoded'
     selectedRow: null, // { kind: 'frame'|'transfer', item }
     selectedNodeId: null,
+    autoScrolling: false,
     rxCount: 0,
     txCount: 0,
     transferCount: 0,
@@ -680,11 +699,33 @@ async function boot() {
     return true;
   }
 
+  function scrollMonitorToBottom() {
+    const wrap = $('mon-table-wrap');
+    if (!wrap) return;
+    state.autoScrolling = true;
+    wrap.scrollTop = wrap.scrollHeight;
+    requestAnimationFrame(() => {
+      state.autoScrolling = false;
+    });
+  }
+
   function renderMonitor() {
     const flt = getMonitorFilters();
     const thead = $('mon-thead');
     const tbody = $('mon-tbody');
     const wrap = $('mon-table-wrap');
+
+    // Clear selected packet from dissector if it no longer matches the current filter or view.
+    if (state.selectedRow) {
+      const wantKind = state.monView === 'frames' ? 'frame' : 'transfer';
+      const isXfer = state.selectedRow.kind === 'transfer';
+      const stillMatches = state.selectedRow.kind === wantKind &&
+        matchesMonitorFilter(state.selectedRow.item, flt, isXfer);
+      if (!stillMatches) {
+        state.selectedRow = null;
+        renderDissector();
+      }
+    }
 
     if (state.monView === 'frames') {
       thead.innerHTML = '<tr><th>Dir</th><th>Time</th><th>CAN ID</th><th>Fmt</th><th>Data Hex</th><th>ASCII</th><th>Src</th><th>Dst</th><th>Data Type</th></tr>';
@@ -739,14 +780,18 @@ async function boot() {
     }
 
     if ($('chk-autoscroll').checked && !state.monPaused) {
-      wrap.scrollTop = wrap.scrollHeight;
+      scrollMonitorToBottom();
     }
   }
 
   function renderDissector() {
     const metaEl = $('dissector-meta');
     const bodyEl = $('dissector-body');
-    if (!state.selectedRow) {
+    const flt = getMonitorFilters();
+    if (
+      !state.selectedRow ||
+      !matchesMonitorFilter(state.selectedRow.item, flt, state.selectedRow.kind === 'transfer')
+    ) {
       metaEl.textContent = 'Select any CAN frame or DroneCAN transfer to inspect its encoded wire bytes and decoded DSDL fields.';
       bodyEl.innerHTML = '';
       return;
@@ -1660,6 +1705,21 @@ async function boot() {
     $(id).addEventListener('change', renderMonitor);
   });
 
+  $('chk-autoscroll').addEventListener('change', () => {
+    if ($('chk-autoscroll').checked) {
+      scrollMonitorToBottom();
+    }
+  });
+
+  $('mon-table-wrap').addEventListener('scroll', () => {
+    if (state.autoScrolling || !$('chk-autoscroll').checked) return;
+    const wrap = $('mon-table-wrap');
+    const distFromBottom = wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight;
+    if (distFromBottom > 12) {
+      $('chk-autoscroll').checked = false;
+    }
+  });
+
   $('mon-tbody').addEventListener('click', (ev) => {
     const tr = ev.target.closest('tr');
     if (!tr) return;
@@ -1667,6 +1727,7 @@ async function boot() {
       const seq = Number(tr.dataset.seq);
       const item = state.frames.find((f) => f.seq === seq);
       if (item) {
+        $('chk-autoscroll').checked = false;
         state.selectedRow = { kind: 'frame', item };
         renderMonitor();
         renderDissector();
@@ -1675,6 +1736,7 @@ async function boot() {
       const seq = Number(tr.dataset.xseq);
       const item = state.transfers.find((x) => x.seq === seq);
       if (item) {
+        $('chk-autoscroll').checked = false;
         state.selectedRow = { kind: 'transfer', item };
         renderMonitor();
         renderDissector();
