@@ -150,6 +150,7 @@ class WifiAp {
   uint32_t rng_counter_ = 1U;
   uint64_t last_beacon_us_ = 0ULL;
   uint64_t last_phy_poll_us_ = 0ULL;
+  uint64_t last_class3_deauth_us_ = 0ULL;
 
   Client clients_[kMaxClients]{};
   mucore::SpscRing<EthSlot, kEthRxQueueDepth> eth_rx_{};

@@ -388,7 +388,31 @@ void test_wifi_ap_wpa2_ccmp() {
   ap_cfg2.passphrase = "newpass123";
   assert(ap.reconfigure(ap_cfg2, now + 4000ULL));
   assert(ap.authorized_client_count() == 0U);
-  std::printf("  PASS  wifi_ap <-> mucore::WifiSta (WPA2-PSK 4-way, PTK & GTK CCMP)\n");
+
+  // 5) Class 3 Data frame from non-associated STA triggers Deauth (Reason 7)
+  //    so clients auto-reconnect cleanly after an AP reboot.
+  {
+    const uint8_t stale_sta[6] = {0x02, 0x99, 0x88, 0x77, 0x66, 0x55};
+    uint8_t null_mpdu[24]{};
+    null_mpdu[0] = 0x48U;  // Data, Subtype=4 (Null)
+    null_mpdu[1] = 0x11U;  // ToDS=1, PM=1
+    std::memcpy(null_mpdu + 4U, ap_mac, 6U);
+    std::memcpy(null_mpdu + 10U, stale_sta, 6U);
+    std::memcpy(null_mpdu + 16U, ap_mac, 6U);
+    // Drain any prior STA RX queue first, then inject stale Null Data to AP.
+    mucore::hal::WifiRxMeta meta{};
+    uint8_t drain[128]{};
+    while (sta_mac_hw.receive(drain, sizeof(drain), meta) > 0U) {}
+    assert(sta_mac_hw.transmit(null_mpdu, sizeof(null_mpdu),
+                               mucore::hal::WifiTxRate::g_6m, false));
+    ap.poll(now + 10000ULL);
+    const size_t dlen = sta_mac_hw.receive(drain, sizeof(drain), meta);
+    assert(dlen == 26U);
+    assert(drain[0] == 0xC0U);  // Mgmt Deauth (subtype 12)
+    assert(std::memcmp(drain + 4U, stale_sta, 6U) == 0);
+    assert(drain[24] == 7U && drain[25] == 0U);  // Reason 7
+  }
+  std::printf("  PASS  wifi_ap <-> mucore::WifiSta (WPA2-PSK 4-way, PTK & GTK CCMP, Class 3 Deauth)\n");
 }
 
 // ---- Test 4: DhcpServerCore (10.65.82.128..192) ----

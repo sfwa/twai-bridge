@@ -90,6 +90,18 @@ bool WifiAp::start(const uint8_t ap_mac[6], const ApConfig& cfg,
   std::memcpy(ap_mac_, ap_mac, 6U);
   if (!mac_.open(ap_mac_)) return false;
 
+#if defined(MUCORE_ESP32C3)
+  // Bypass ESP32-C3 MAC hardware crypto filtering on interfaces 0/1 so
+  // Protected=1 frames addressed to our AP MAC enter RX DMA intact for
+  // software / HW-AES-128 CCMP decryption.
+  constexpr uint32_t kWifiBase = 0x60033000U;
+  mucore::mmio::write(kWifiBase + 0x800U, 0U);
+  mucore::mmio::write(kWifiBase + 0x804U, 0U);
+  mucore::mmio::write(kWifiBase + 0x810U, 0U);
+  mucore::mmio::write(kWifiBase + 0x814U, 0U);
+  mucore::mmio::clear_bits(kWifiBase + 0x840U, 0x00000019U);
+#endif
+
   running_ = true;
   if (!reconfigure(cfg, now_us)) {
     stop();
@@ -587,7 +599,21 @@ void WifiAp::handle_data(const MacHeader& hdr, const uint8_t* mpdu, size_t len,
   if (!mac_equal(hdr.addr1, ap_mac_)) return;
 
   Client* c = find_client(hdr.addr2);
-  if (c == nullptr || c->state == ClientState::unused) return;
+  if (c == nullptr || c->state == ClientState::unused) {
+    // IEEE 802.11 Class 3 frame from non-associated STA (e.g. after AP reboot):
+    // send rate-limited Deauth (Reason 7) so the client re-associates cleanly.
+    if (last_class3_deauth_us_ == 0ULL ||
+        (now_us - last_class3_deauth_us_) >= 500000ULL) {
+      uint8_t frame[32]{};
+      const size_t flen = build_deauth(frame, sizeof(frame), hdr.addr2, ap_mac_,
+                                       ap_mac_, ++tx_seq_, 7U);
+      if (flen > 0U) {
+        (void)mac_.transmit(frame, flen, mucore::hal::WifiTxRate::g_6m, false);
+      }
+      last_class3_deauth_us_ = now_us;
+    }
+    return;
+  }
   c->last_seen_us = now_us;
 
   // Ignore Null Data / QoS Null keepalive frames (subtype bit 2 set) after
