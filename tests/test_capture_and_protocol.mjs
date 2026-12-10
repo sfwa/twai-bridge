@@ -14,8 +14,12 @@ import {
 } from '../web/bus_util.js';
 import {
   CaptureStore,
+  LEGACY_STORAGE_KEY,
   MAX_MAX_FRAMES,
   MIN_MAX_FRAMES,
+  MemoryIndexedDbBackend,
+  decodeFramesChunk,
+  encodeFramesChunk,
   exportCaptureJson,
   exportCaptureNdjson,
   filterCapturedFrames,
@@ -86,9 +90,9 @@ const dc = await DroneCanWasm.fromBytes(wasmBytes, constants);
 
 console.log('Running capture, replay, protocol, and bundle verification suite...');
 
-await test('CaptureStore persists to localStorage, restores, filters by time/node/type, and round-trips NDJSON & JSON', () => {
-  const storage = new MemoryStorage();
-  const store = new CaptureStore(storage, { maxFrames: 500, budgetBytes: 200000 });
+await test('CaptureStore persists binary chunks to IndexedDB, restores, migrates legacy localStorage, filters, and round-trips NDJSON & JSON', async () => {
+  const backend = new MemoryIndexedDbBackend();
+  const store = new CaptureStore({ backend, legacyStorage: null, maxFrames: 500 });
 
   const makeMsgFrame = (src, typeName, val, tsUs, tid) => {
     const enc = dc.encodePayload(typeName, 'message', val, true);
@@ -125,11 +129,21 @@ await test('CaptureStore persists to localStorage, restores, filters by time/nod
   store.append(makeReqFrame(127, 42, 'uavcan.protocol.GetNodeInfo', {}, t0 + 2_000_000n, 2));
   store.append(makeMsgFrame(51, 'uavcan.equipment.esc.RawCommand', { cmd: [100, 200] }, t0 + 3_000_000n, 3));
 
-  const bytes = store.persist('sfwa');
-  assert.ok(bytes > 0);
+  // Verify compact binary chunk encoding (8B header + 15B/frame + payload bytes)
+  const rawChunk = encodeFramesChunk(store.frames);
+  const decodedChunk = decodeFramesChunk(rawChunk, dc);
+  assert.equal(decodedChunk.length, 4);
+  assert.equal(decodedChunk[2].dir, 'tx');
+  assert.equal(decodedChunk[2].timestampUs, t0 + 2_000_000n);
+  assert.ok(decodedChunk[0].udp.length >= 10);
 
-  const restoredStore = new CaptureStore(storage);
-  assert.equal(restoredStore.restore(dc), 4);
+  const bytes = await store.persist();
+  assert.equal(bytes, rawChunk.byteLength);
+
+  const restoredStore = new CaptureStore({ backend, legacyStorage: null, maxFrames: 500 });
+  assert.equal(await restoredStore.restore(dc), 4);
+  assert.equal(restoredStore.getStats().persistedFrames, 4);
+  assert.equal(restoredStore.getStats().persistedBytes, bytes);
 
   // Filter by time range [0.5s, 2.5s] -> frames at 1s and 2s
   const byTime = filterCapturedFrames(restoredStore.frames, { startSec: 0.5, endSec: 2.5 }, dc);
@@ -169,6 +183,15 @@ await test('CaptureStore persists to localStorage, restores, filters by time/nod
   const parsedJs = parseCaptureVector(jsonTxt, dc);
   assert.equal(parsedJs.frames.length, 4);
   assert.equal(parsedJs.frames[3].canId, restoredStore.frames[3].canId);
+
+  // One-time transparent migration from legacy localStorage NDJSON into IndexedDB
+  const legacyStorage = new MemoryStorage();
+  legacyStorage.setItem(LEGACY_STORAGE_KEY, ndjson);
+  const freshBackend = new MemoryIndexedDbBackend();
+  const migratedStore = new CaptureStore({ backend: freshBackend, legacyStorage, maxFrames: 500 });
+  assert.equal(await migratedStore.restore(dc), 4);
+  assert.equal(legacyStorage.getItem(LEGACY_STORAGE_KEY), null);
+  assert.equal((await freshBackend.getAllChunks()).length, 1);
 });
 
 await test('end-to-end DroneCAN NodeMonitor, ParamClient, RestartNode, and Remote Firmware Update over DemoBus', async () => {
@@ -386,9 +409,9 @@ await test('config_store persists UI and bridge configuration to localStorage an
   assert.equal(loadConfigFromStorage(storage), null);
 });
 
-await test('CaptureStore supports runtime-configurable buffer sizing and trims oldest frames cleanly', () => {
-  const storage = new MemoryStorage();
-  const store = new CaptureStore(storage, { maxFrames: 200, budgetBytes: 200000 });
+await test('CaptureStore supports runtime-configurable buffer sizing, incremental IndexedDB pruning, and trimming', async () => {
+  const backend = new MemoryIndexedDbBackend();
+  const store = new CaptureStore({ backend, legacyStorage: null, maxFrames: 200 });
   assert.equal(store.maxFrames, 200);
 
   for (let i = 0; i < 250; i++) {
@@ -401,20 +424,37 @@ await test('CaptureStore supports runtime-configurable buffer sizing and trims o
       iface: 0,
       data: new Uint8Array([i & 0xFF, 0, 0, 0, 0, 0, 0, 0xC0]),
     });
+    if (i === 99 || i === 199 || i === 249) {
+      await store.persist();
+    }
   }
   assert.equal(store.count, 200);
   assert.equal(store.frames[0].data[0], 50);
   assert.equal(store.frames[199].data[0], 249);
 
-  // Shrink below current count -> keeps newest 120
+  // Shrink below current count -> keeps newest 120 in RAM and compacts IndexedDB to 120 frames
   assert.equal(store.setMaxFrames(120), 120);
   assert.equal(store.count, 120);
   assert.equal(store.frames[0].data[0], 130);
   assert.equal(store.frames[119].data[0], 249);
 
+  await store.persist();
+  assert.equal(store.getStats().persistedFrames, 120);
+  assert.equal(store.getStats().persistedBytes, 8 + 120 * 23);
+
+  const reloaded = new CaptureStore({ backend, legacyStorage: null, maxFrames: 120 });
+  assert.equal(await reloaded.restore(dc), 120);
+  assert.equal(reloaded.frames[0].data[0], 130);
+  assert.equal(reloaded.frames[119].data[0], 249);
+
+  // Clear wipes IndexedDB as well
+  await store.clear();
+  assert.equal(store.count, 0);
+  assert.equal((await backend.getAllChunks()).length, 0);
+
   // Out-of-range clamps to [MIN_MAX_FRAMES, MAX_MAX_FRAMES]
   assert.equal(store.setMaxFrames(5), MIN_MAX_FRAMES);
-  assert.equal(store.count, MIN_MAX_FRAMES);
+  assert.equal(store.maxFrames, MIN_MAX_FRAMES);
   assert.equal(store.setMaxFrames(10_000_000), MAX_MAX_FRAMES);
   assert.equal(store.maxFrames, MAX_MAX_FRAMES);
 });
@@ -554,6 +594,8 @@ await test('bundled dist/index.html inline JS parses cleanly, has zero native se
   assert.ok(!html.includes('id="btn-demo"'), 'separate Demo Bus button should be removed');
   assert.ok(!html.includes('id="btn-disconnect"'), 'separate Disconnect button should be removed');
   assert.ok(html.includes('id="cap-max-frames"'));
+  assert.ok(html.includes('IndexedDB Footprint'));
+  assert.ok(!html.includes('localStorage Footprint'), 'capture footprint label should use IndexedDB');
   assert.ok(html.includes('id="meta-util-1m"'));
   assert.ok(html.includes('id="meta-util-2m"'));
   assert.ok(html.includes('id="meta-util-5m"'));

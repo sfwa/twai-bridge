@@ -1,22 +1,273 @@
-/* Timestamped CAN/DroneCAN capture store (localStorage), filtered export,
+/* Timestamped CAN/DroneCAN capture store (IndexedDB), filtered export,
  * vector upload parser, and timed replay controller.
  *
- * Wire format: twai-bridge-capture-v1 (NDJSON or JSON object).
+ * Export/replay wire format: twai-bridge-capture-v1 (NDJSON or JSON object).
+ * Browser persistence: chunked compact binary records ("TCH1") in IndexedDB
+ * (23 bytes per 8-byte Classic CAN frame, async off-main-thread writes, with
+ * automatic one-time migration from legacy localStorage captures).
  */
 
 import { bytesToHex, decodeCanId, hexToBytes } from './wasm_bridge.js';
 
 export const CAPTURE_FORMAT = 'twai-bridge-capture-v1';
-export const STORAGE_KEY = 'sfwa.twai_bridge.capture.v1';
+export const LEGACY_STORAGE_KEY = 'sfwa.twai_bridge.capture.v1';
+export const STORAGE_KEY = LEGACY_STORAGE_KEY;
+export const IDB_NAME = 'sfwa_twai_bridge_capture';
+export const IDB_VERSION = 1;
+export const IDB_STORE = 'chunks';
 export const DEFAULT_MAX_FRAMES = 5000;
 export const MIN_MAX_FRAMES = 100;
 export const MAX_MAX_FRAMES = 500000;
-export const DEFAULT_STORAGE_BUDGET_BYTES = 1800000; // ~1.8 MB safe across browsers
+
+const CHUNK_MAGIC = 0x31484354; // "TCH1" little-endian
+const CHUNK_HEADER_BYTES = 8;
+const FRAME_FIXED_BYTES = 15; // tsUs(8) + canId(4) + flags(1) + iface(1) + dataLen(1)
+const REWRITE_SLICE_FRAMES = 32768;
+const COMPACT_CHUNK_LIMIT = 512;
 
 export function clampMaxFrames(val, fallback = DEFAULT_MAX_FRAMES) {
   const n = Number(val);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(MIN_MAX_FRAMES, Math.min(MAX_MAX_FRAMES, Math.trunc(n)));
+}
+
+export function encodeFramesChunk(frames) {
+  const list = Array.isArray(frames) ? frames : [];
+  let totalBytes = CHUNK_HEADER_BYTES;
+  for (let i = 0; i < list.length; i++) {
+    const d = list[i].data;
+    const dlen = d ? Math.min(64, d.length) : 0;
+    totalBytes += FRAME_FIXED_BYTES + dlen;
+  }
+  const out = new Uint8Array(totalBytes);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, CHUNK_MAGIC, true);
+  dv.setUint32(4, list.length >>> 0, true);
+  let off = CHUNK_HEADER_BYTES;
+  for (let i = 0; i < list.length; i++) {
+    const f = list[i];
+    const tsUs = typeof f.timestampUs === 'bigint'
+      ? (f.timestampUs >= 0n ? f.timestampUs : 0n)
+      : BigInt(Math.max(0, Math.floor(Number(f.timestampUs) || 0)));
+    const data = f.data instanceof Uint8Array ? f.data : new Uint8Array(f.data || []);
+    const dlen = Math.min(64, data.length);
+    const flags =
+      (f.dir === 'tx' ? 1 : 0) |
+      (f.extended !== false ? 2 : 0) |
+      (f.canfd ? 4 : 0);
+
+    dv.setBigUint64(off, tsUs, true);
+    dv.setUint32(off + 8, (f.canId >>> 0), true);
+    out[off + 12] = flags;
+    out[off + 13] = (Number(f.iface) || 0) & 0xFF;
+    out[off + 14] = dlen;
+    if (dlen > 0) {
+      out.set(data.subarray(0, dlen), off + 15);
+    }
+    off += FRAME_FIXED_BYTES + dlen;
+  }
+  return out;
+}
+
+export function decodeFramesChunk(bytes, wasm = null) {
+  const src = bytes instanceof Uint8Array
+    ? bytes
+    : (bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : new Uint8Array(bytes || []));
+  if (src.byteLength < CHUNK_HEADER_BYTES) return [];
+  const dv = new DataView(src.buffer, src.byteOffset, src.byteLength);
+  if (dv.getUint32(0, true) !== CHUNK_MAGIC) return [];
+  const count = dv.getUint32(4, true);
+  const frames = [];
+  let off = CHUNK_HEADER_BYTES;
+  for (let i = 0; i < count; i++) {
+    if (off + FRAME_FIXED_BYTES > src.byteLength) break;
+    const timestampUs = dv.getBigUint64(off, true);
+    const canId = dv.getUint32(off + 8, true) >>> 0;
+    const flags = src[off + 12];
+    const iface = src[off + 13];
+    const dlen = src[off + 14];
+    off += FRAME_FIXED_BYTES;
+    if (off + dlen > src.byteLength) break;
+    const data = src.slice(off, off + dlen);
+    off += dlen;
+    const dir = (flags & 1) ? 'tx' : 'rx';
+    const extended = (flags & 2) !== 0;
+    const canfd = (flags & 4) !== 0;
+    const udp = wasm ? wasm.udpPack({ canId, extended, canfd, data }) : new Uint8Array(0);
+    frames.push({
+      timestampUs,
+      dir,
+      iface,
+      canId,
+      extended,
+      canfd,
+      data,
+      udp,
+    });
+  }
+  return frames;
+}
+
+function idbReq(req) {
+  return new Promise((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error('IndexedDB request failed'));
+  });
+}
+
+function idbTxDone(tx) {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
+    tx.onerror = () => reject(tx.error || new Error('IndexedDB transaction error'));
+  });
+}
+
+export class IndexedDbCaptureBackend {
+  constructor(dbName = IDB_NAME) {
+    this.dbName = dbName;
+    this._dbPromise = null;
+  }
+
+  open() {
+    if (this._dbPromise) return this._dbPromise;
+    if (typeof globalThis.indexedDB === 'undefined') {
+      return Promise.reject(new Error('IndexedDB unavailable'));
+    }
+    this._dbPromise = new Promise((resolve, reject) => {
+      const req = globalThis.indexedDB.open(this.dbName, IDB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE, { keyPath: 'id', autoIncrement: true });
+        }
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => {
+          db.close();
+          this._dbPromise = null;
+        };
+        resolve(db);
+      };
+      req.onerror = () => {
+        this._dbPromise = null;
+        reject(req.error || new Error('Failed to open IndexedDB'));
+      };
+    });
+    return this._dbPromise;
+  }
+
+  async putChunk({ count, byteLength, bytes }) {
+    const db = await this.open();
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    const store = tx.objectStore(IDB_STORE);
+    const id = await idbReq(store.put({ count, byteLength, bytes }));
+    await idbTxDone(tx);
+    return id;
+  }
+
+  async deleteChunks(ids) {
+    if (!ids || !ids.length) return;
+    const db = await this.open();
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    const store = tx.objectStore(IDB_STORE);
+    for (let i = 0; i < ids.length; i++) {
+      store.delete(ids[i]);
+    }
+    await idbTxDone(tx);
+  }
+
+  async replaceAll(chunks) {
+    const db = await this.open();
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    const store = tx.objectStore(IDB_STORE);
+    store.clear();
+    const pendingReqs = [];
+    for (let i = 0; i < chunks.length; i++) {
+      const c = chunks[i];
+      pendingReqs.push({
+        meta: { count: c.count, byteLength: c.byteLength },
+        req: store.put({ count: c.count, byteLength: c.byteLength, bytes: c.bytes }),
+      });
+    }
+    await idbTxDone(tx);
+    return pendingReqs.map((p) => ({ id: p.req.result, ...p.meta }));
+  }
+
+  async getAllChunks() {
+    const db = await this.open();
+    const tx = db.transaction(IDB_STORE, 'readonly');
+    const store = tx.objectStore(IDB_STORE);
+    const rows = await idbReq(store.getAll());
+    rows.sort((a, b) => a.id - b.id);
+    return rows;
+  }
+
+  async clear() {
+    const db = await this.open();
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    tx.objectStore(IDB_STORE).clear();
+    await idbTxDone(tx);
+  }
+
+  async estimateQuota() {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.storage && typeof navigator.storage.estimate === 'function') {
+        const est = await navigator.storage.estimate();
+        return {
+          usage: Number(est.usage) || 0,
+          quota: Number(est.quota) || 0,
+        };
+      }
+    } catch {
+      // Ignore estimate errors in restricted contexts.
+    }
+    return null;
+  }
+}
+
+export class MemoryIndexedDbBackend {
+  constructor({ quota = 512 * 1024 * 1024 } = {}) {
+    this._rows = new Map();
+    this._nextId = 1;
+    this._quota = quota;
+  }
+
+  async putChunk({ count, byteLength, bytes }) {
+    const id = this._nextId++;
+    this._rows.set(id, { id, count, byteLength, bytes: new Uint8Array(bytes) });
+    return id;
+  }
+
+  async deleteChunks(ids) {
+    for (const id of (ids || [])) this._rows.delete(id);
+  }
+
+  async replaceAll(chunks) {
+    this._rows.clear();
+    const meta = [];
+    for (const c of (chunks || [])) {
+      const id = this._nextId++;
+      this._rows.set(id, { id, count: c.count, byteLength: c.byteLength, bytes: new Uint8Array(c.bytes) });
+      meta.push({ id, count: c.count, byteLength: c.byteLength });
+    }
+    return meta;
+  }
+
+  async getAllChunks() {
+    return Array.from(this._rows.values()).sort((a, b) => a.id - b.id);
+  }
+
+  async clear() {
+    this._rows.clear();
+  }
+
+  async estimateQuota() {
+    let usage = 0;
+    for (const r of this._rows.values()) usage += r.byteLength;
+    return { usage, quota: this._quota };
+  }
 }
 
 export function frameToRecord(frame, baseTsUs = 0n) {
@@ -246,17 +497,26 @@ export function parseCaptureVector(text, wasm = null) {
 }
 
 export class CaptureStore {
-  constructor(storage = null, { maxFrames = DEFAULT_MAX_FRAMES, budgetBytes = DEFAULT_STORAGE_BUDGET_BYTES } = {}) {
-    this.storage = storage || (typeof globalThis.localStorage !== 'undefined' ? globalThis.localStorage : null);
+  constructor({ backend = null, legacyStorage = undefined, maxFrames = DEFAULT_MAX_FRAMES } = {}) {
+    this._backend = backend || (typeof globalThis.indexedDB !== 'undefined' ? new IndexedDbCaptureBackend() : null);
+    this._legacyStorage = legacyStorage !== undefined
+      ? legacyStorage
+      : (typeof globalThis.localStorage !== 'undefined' ? globalThis.localStorage : null);
     this.maxFrames = clampMaxFrames(maxFrames, DEFAULT_MAX_FRAMES);
-    this.budgetBytes = budgetBytes;
     this._buf = [];
     this._head = 0;
+    this._pending = [];
+    this._chunksMeta = []; // [{ id, count, byteLength }]
     this.recording = true;
     this.autoPersist = true;
     this._dirty = false;
-    this._lastPersistBytes = 0;
-    this._lastPersistCount = 0;
+    this._needsPrune = false;
+    this._needsRewrite = false;
+    this._persistedBytes = 0;
+    this._persistedFrames = 0;
+    this._quotaBytes = 0;
+    this._generation = 0;
+    this._persistInFlight = null;
   }
 
   get count() {
@@ -276,6 +536,17 @@ export class CaptureStore {
     this._head = 0;
   }
 
+  _recomputePersistedTotals() {
+    let bytes = 0;
+    let count = 0;
+    for (let i = 0; i < this._chunksMeta.length; i++) {
+      bytes += this._chunksMeta[i].byteLength;
+      count += this._chunksMeta[i].count;
+    }
+    this._persistedBytes = bytes;
+    this._persistedFrames = count;
+  }
+
   setMaxFrames(nextMax) {
     const clamped = clampMaxFrames(nextMax, this.maxFrames);
     this.maxFrames = clamped;
@@ -287,6 +558,13 @@ export class CaptureStore {
         this._head = 0;
       }
       this._dirty = true;
+    }
+    if (this._pending.length > this.maxFrames) {
+      this._pending = this._pending.slice(-this.maxFrames);
+    }
+    if (this._persistedFrames > this.maxFrames) {
+      this._needsPrune = true;
+      this._needsRewrite = true;
     }
     return this.maxFrames;
   }
@@ -301,104 +579,197 @@ export class CaptureStore {
         this._head = 0;
       }
     }
+    this._pending.push(frame);
+    if (this._pending.length > this.maxFrames) {
+      // Pending queue wrapped past maxFrames while unpersisted: rewrite snapshot on next flush.
+      this._pending = [];
+      this._needsRewrite = true;
+    }
     this._dirty = true;
   }
 
-  clear() {
+  async clear() {
+    this._generation++;
     this._buf = [];
     this._head = 0;
+    this._pending = [];
+    this._chunksMeta = [];
     this._dirty = false;
-    this._lastPersistBytes = 0;
-    this._lastPersistCount = 0;
-    if (this.storage) {
+    this._needsPrune = false;
+    this._needsRewrite = false;
+    this._persistedBytes = 0;
+    this._persistedFrames = 0;
+    if (this._legacyStorage) {
       try {
-        this.storage.removeItem(STORAGE_KEY);
+        this._legacyStorage.removeItem(LEGACY_STORAGE_KEY);
       } catch {
-        // Ignore storage quota / privacy mode errors.
+        // Ignore storage errors.
+      }
+    }
+    if (this._backend) {
+      try {
+        await this._backend.clear();
+      } catch {
+        // Ignore IndexedDB errors in restricted contexts.
       }
     }
   }
 
-  persist(codecName = 'sfwa', { force = false } = {}) {
-    if (!this.storage) return this._lastPersistBytes;
-    if (!force && (!this.autoPersist || !this._dirty)) return this._lastPersistBytes;
-    const total = this.count;
-    const savedAt = new Date().toISOString();
-    const headerReserve = 160;
-    let startIdx = this._buf.length;
-    let estBytes = headerReserve;
-
-    // Walk backwards from newest frame so large RAM buffers (e.g. 100k+ frames)
-    // only inspect the newest tail that fits inside localStorage budgetBytes.
-    for (let i = this._buf.length - 1; i >= this._head; i--) {
-      const lineLen = JSON.stringify(frameToRecord(this._buf[i], 0n)).length + 1;
-      if (estBytes + lineLen > this.budgetBytes && startIdx < this._buf.length) {
-        break;
+  async persist({ force = false } = {}) {
+    if (!this._backend) return this._persistedBytes;
+    if (!force && (!this.autoPersist || (!this._dirty && !this._needsPrune && !this._needsRewrite))) {
+      return this._persistedBytes;
+    }
+    if (this._persistInFlight) {
+      await this._persistInFlight;
+      if (!force && (!this._dirty && !this._needsPrune && !this._needsRewrite)) {
+        return this._persistedBytes;
       }
-      if (estBytes + lineLen > this.budgetBytes) {
-        break;
-      }
-      estBytes += lineLen;
-      startIdx = i;
     }
 
-    const sliceCount = this._buf.length - startIdx;
-    const baseTs = sliceCount > 0 ? this._buf[startIdx].timestampUs : 0n;
-    const header = JSON.stringify({
-      format: CAPTURE_FORMAT,
-      version: 1,
-      saved_at: savedAt,
-      codec: codecName,
-      frame_count: sliceCount,
-    });
-    const lines = [header];
-    for (let i = startIdx; i < this._buf.length; i++) {
-      lines.push(JSON.stringify(frameToRecord(this._buf[i], baseTs)));
-    }
-    const payload = lines.join('\n');
+    const gen = this._generation;
+    const run = (async () => {
+      try {
+        if (this._needsRewrite || this._chunksMeta.length > COMPACT_CHUNK_LIMIT) {
+          const all = this.frames.slice();
+          this._pending = [];
+          this._needsRewrite = false;
+          this._needsPrune = false;
+          const chunks = [];
+          for (let i = 0; i < all.length; i += REWRITE_SLICE_FRAMES) {
+            const part = all.slice(i, i + REWRITE_SLICE_FRAMES);
+            const bytes = encodeFramesChunk(part);
+            chunks.push({ count: part.length, byteLength: bytes.byteLength, bytes });
+          }
+          const newMeta = await this._backend.replaceAll(chunks);
+          if (gen !== this._generation) return this._persistedBytes;
+          this._chunksMeta = newMeta;
+          this._recomputePersistedTotals();
+          this._dirty = this._pending.length > 0;
+        } else {
+          const batch = this._pending.splice(0, this._pending.length);
+          if (batch.length > 0) {
+            const bytes = encodeFramesChunk(batch);
+            const id = await this._backend.putChunk({
+              count: batch.length,
+              byteLength: bytes.byteLength,
+              bytes,
+            });
+            if (gen !== this._generation) {
+              await this._backend.deleteChunks([id]).catch(() => {});
+              return this._persistedBytes;
+            }
+            this._chunksMeta.push({ id, count: batch.length, byteLength: bytes.byteLength });
+          }
 
-    try {
-      this.storage.setItem(STORAGE_KEY, payload);
-      this._lastPersistBytes = payload.length;
-      this._lastPersistCount = sliceCount;
-      this._dirty = false;
-    } catch {
-      // If browser quota is tighter than budgetBytes, retry once with the newest half
-      // of the persist slice without discarding in-RAM frames.
-      if (sliceCount > 64) {
-        const halfStart = startIdx + Math.floor(sliceCount / 2);
-        const halfSlice = this._buf.slice(halfStart);
-        try {
-          const compact = exportCaptureNdjson(halfSlice, { codec: codecName });
-          this.storage.setItem(STORAGE_KEY, compact);
-          this._lastPersistBytes = compact.length;
-          this._lastPersistCount = halfSlice.length;
-          this._dirty = false;
-        } catch {
-          // Keep all frames in RAM even if localStorage is unavailable or full.
+          this._recomputePersistedTotals();
+
+          // Drop expired oldest whole chunks while keeping at least maxFrames persisted.
+          const deleteIds = [];
+          while (
+            this._chunksMeta.length > 1 &&
+            (this._persistedFrames - this._chunksMeta[0].count) >= this.maxFrames
+          ) {
+            const oldest = this._chunksMeta.shift();
+            deleteIds.push(oldest.id);
+            this._persistedFrames -= oldest.count;
+            this._persistedBytes -= oldest.byteLength;
+          }
+          if (deleteIds.length > 0) {
+            await this._backend.deleteChunks(deleteIds);
+            if (gen !== this._generation) return this._persistedBytes;
+          }
+
+          // If a single large oldest chunk causes >25% overhang above maxFrames, compact next cycle.
+          if (this._persistedFrames > this.maxFrames + Math.max(256, Math.floor(this.maxFrames * 0.25))) {
+            this._needsRewrite = true;
+          }
+          this._needsPrune = false;
+          this._dirty = this._pending.length > 0;
         }
-      } else if (total === 0) {
-        this._dirty = false;
+
+        if (this._quotaBytes === 0 && typeof this._backend.estimateQuota === 'function') {
+          const est = await this._backend.estimateQuota();
+          if (est && est.quota > 0 && gen === this._generation) {
+            this._quotaBytes = est.quota;
+          }
+        }
+      } catch {
+        // Keep all frames in RAM even if IndexedDB is unavailable or quota is exceeded.
+      }
+      return this._persistedBytes;
+    })();
+
+    this._persistInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (this._persistInFlight === run) {
+        this._persistInFlight = null;
       }
     }
-    return this._lastPersistBytes;
   }
 
-  restore(wasm = null) {
-    if (!this.storage) return 0;
-    try {
-      const raw = this.storage.getItem(STORAGE_KEY);
-      if (!raw) return 0;
-      const parsed = parseCaptureVector(raw, wasm);
-      this._buf = parsed.frames.slice(-this.maxFrames);
-      this._head = 0;
-      this._lastPersistBytes = raw.length;
-      this._lastPersistCount = this.count;
-      this._dirty = false;
-      return this.count;
-    } catch {
-      return 0;
+  async restore(wasm = null) {
+    let loaded = [];
+    if (this._backend) {
+      try {
+        const rows = await this._backend.getAllChunks();
+        this._chunksMeta = [];
+        for (let i = 0; i < rows.length; i++) {
+          const r = rows[i];
+          const decoded = decodeFramesChunk(r.bytes, wasm);
+          this._chunksMeta.push({
+            id: r.id,
+            count: decoded.length,
+            byteLength: r.byteLength || (r.bytes ? r.bytes.byteLength : 0),
+          });
+          for (let j = 0; j < decoded.length; j++) {
+            loaded.push(decoded[j]);
+          }
+        }
+        this._recomputePersistedTotals();
+        if (typeof this._backend.estimateQuota === 'function') {
+          const est = await this._backend.estimateQuota();
+          if (est && est.quota > 0) this._quotaBytes = est.quota;
+        }
+      } catch {
+        loaded = [];
+      }
     }
+
+    // One-time transparent migration from legacy localStorage capture format.
+    if (loaded.length === 0 && this._legacyStorage) {
+      try {
+        const raw = this._legacyStorage.getItem(LEGACY_STORAGE_KEY);
+        if (raw) {
+          const parsed = parseCaptureVector(raw, wasm);
+          loaded = parsed.frames.slice(-this.maxFrames);
+          if (loaded.length > 0) {
+            this._buf = loaded;
+            this._head = 0;
+            this._pending = [];
+            this._needsRewrite = true;
+            this._dirty = true;
+            await this.persist({ force: true });
+          }
+          this._legacyStorage.removeItem(LEGACY_STORAGE_KEY);
+          return this.count;
+        }
+      } catch {
+        // Ignore corrupt legacy localStorage payload.
+      }
+    }
+
+    if (loaded.length > this.maxFrames) {
+      loaded = loaded.slice(-this.maxFrames);
+      this._needsRewrite = true;
+    }
+    this._buf = loaded;
+    this._head = 0;
+    this._pending = [];
+    this._dirty = false;
+    return this.count;
   }
 
   getStats() {
@@ -409,9 +780,9 @@ export class CaptureStore {
     return {
       frameCount,
       maxFrames: this.maxFrames,
-      persistedFrames: this._lastPersistCount,
-      persistedBytes: this._lastPersistBytes,
-      budgetBytes: this.budgetBytes,
+      persistedFrames: this._persistedFrames,
+      persistedBytes: this._persistedBytes,
+      quotaBytes: this._quotaBytes,
       durationSec,
     };
   }

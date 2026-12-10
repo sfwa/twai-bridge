@@ -438,27 +438,27 @@
     <div class="grid-2">
       <div class="card stack">
         <div class="card-head" style="margin-bottom:0">
-          <h3 class="card-title">LocalStorage Capture &amp; Filtered Export</h3>
+          <h3 class="card-title">IndexedDB Capture &amp; Filtered Export</h3>
           <span class="pill pill-pass" id="cap-rec-pill">recording</span>
         </div>
 
         <ul class="kv-list">
           <li><span class="k">Captured Frames</span><span class="v" id="cap-stat-frames">0</span></li>
           <li><span class="k">Capture Duration</span><span class="v" id="cap-stat-dur">0.00 s</span></li>
-          <li><span class="k">localStorage Footprint</span><span class="v" id="cap-stat-bytes">0 B</span></li>
+          <li><span class="k">IndexedDB Footprint</span><span class="v" id="cap-stat-bytes">0 B</span></li>
         </ul>
 
         <div class="capture-controls">
           <label class="toolbar-field" for="cap-max-frames">
             <span>Buffer Size</span>
-            <input type="number" id="cap-max-frames" class="mono" min="100" max="500000" step="500" value="5000" style="width:96px" title="Maximum frames retained in the UI capture buffer (100–500,000 frames; localStorage persists the newest ~1.8 MiB)">
+            <input type="number" id="cap-max-frames" class="mono" min="100" max="500000" step="500" value="5000" style="width:96px" title="Maximum frames retained in the capture buffer (100–500,000 frames; persisted asynchronously in IndexedDB)">
             <span>frames</span>
           </label>
           <button class="btn btn-sm" id="btn-cap-toggle">Pause Recording</button>
           <button class="btn btn-sm" id="btn-cap-save-now">Persist Now</button>
           <button class="btn btn-sm btn-danger" id="btn-cap-clear">Clear Storage</button>
           <label style="font-size:12px;color:var(--muted);display:inline-flex;gap:5px;align-items:center">
-            <input type="checkbox" id="chk-cap-auto" checked> Auto-save to localStorage
+            <input type="checkbox" id="chk-cap-auto" checked> Auto-save to IndexedDB
           </label>
         </div>
 

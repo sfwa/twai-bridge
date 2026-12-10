@@ -161,7 +161,8 @@ function esc(s) {
 function fmtBytes(n) {
   if (n < 1024) return `${n} B`;
   if (n < 1048576) return `${(n / 1024).toFixed(1)} KiB`;
-  return `${(n / 1048576).toFixed(2)} MiB`;
+  if (n < 1073741824) return `${(n / 1048576).toFixed(2)} MiB`;
+  return `${(n / 1073741824).toFixed(2)} GiB`;
 }
 
 function fmtTimeFromUs(us) {
@@ -328,12 +329,12 @@ async function boot() {
   let preserveSavedBridgeForm = false;
 
   const savedConfig = loadConfigFromStorage();
-  const capture = new CaptureStore(null, {
+  const capture = new CaptureStore({
     maxFrames: savedConfig?.ui?.capture?.maxFrames ?? DEFAULT_MAX_FRAMES,
   });
-  const restored = capture.restore(wasm);
+  const restored = await capture.restore(wasm);
   if (restored > 0) {
-    toast(`Restored ${restored} captured frames from localStorage`, 'ok');
+    toast(`Restored ${restored} captured frames from IndexedDB`, 'ok');
   }
 
   const busUtil = new BusUtilizationTracker();
@@ -1759,7 +1760,11 @@ async function boot() {
       $('cap-max-frames').value = String(st.maxFrames);
     }
     $('cap-stat-dur').textContent = `${st.durationSec.toFixed(2)} s`;
-    $('cap-stat-bytes').textContent = `${fmtBytes(st.persistedBytes)} / ${fmtBytes(st.budgetBytes)}`;
+    const bytesEl = $('cap-stat-bytes');
+    bytesEl.textContent = fmtBytes(st.persistedBytes);
+    bytesEl.title = st.quotaBytes > 0
+      ? `Stored in IndexedDB (${st.persistedFrames} frames; browser origin quota ~${fmtBytes(st.quotaBytes)})`
+      : `Stored in IndexedDB (${st.persistedFrames} frames)`;
     $('cap-rec-pill').textContent = capture.recording ? 'recording' : 'paused';
     $('cap-rec-pill').className = `pill ${capture.recording ? 'pill-pass' : 'pill-warn'}`;
     $('btn-cap-toggle').textContent = capture.recording ? 'Pause Recording' : 'Resume Recording';
@@ -1771,7 +1776,8 @@ async function boot() {
   function loadReplayVector(frames, meta, label) {
     replay.load(frames, meta);
     $('rep-file-meta').textContent = `${label} · ${frames.length} frames loaded`;
-    const durSec = frames.length >= 2 ? Number((frames[frames.length - 1].relUs ?? 0n) - (frames[0].relUs ?? 0n)) / 1e6 : 0;
+    const tsOf = (f) => (f.relUs !== undefined ? f.relUs : f.timestampUs);
+    const durSec = frames.length >= 2 ? Number(tsOf(frames[frames.length - 1]) - tsOf(frames[0])) / 1e6 : 0;
     $('rep-dur-text').textContent = `${durSec.toFixed(2)} s`;
     $('rep-meta-fmt').textContent = meta?.format || 'twai-bridge-capture-v1';
 
@@ -2580,6 +2586,11 @@ async function boot() {
     inp.value = String(applied);
     renderCapturePanel();
     scheduleConfigSave();
+    if (capture.autoPersist) {
+      capture.persist().then(() => {
+        if (state.activeTab === 'capture') renderCapturePanel();
+      });
+    }
     const trimmed = beforeCount - capture.count;
     if (trimmed > 0) {
       toast(`Capture buffer resized to ${applied} frames (trimmed ${trimmed} oldest)`, 'info');
@@ -2595,19 +2606,16 @@ async function boot() {
     capture.recording = !capture.recording;
     renderCapturePanel();
   });
-  $('btn-cap-save-now').addEventListener('click', () => {
-    const b = capture.persist('sfwa', { force: true });
+  $('btn-cap-save-now').addEventListener('click', async () => {
+    const b = await capture.persist({ force: true });
     const st = capture.getStats();
     renderCapturePanel();
-    const countTxt = st.persistedFrames < st.frameCount
-      ? `newest ${st.persistedFrames} / ${st.frameCount} frames`
-      : `${st.persistedFrames} frames`;
-    toast(`Persisted ${countTxt} (${fmtBytes(b)}) to localStorage`, 'ok');
+    toast(`Persisted ${st.persistedFrames} frames (${fmtBytes(b)}) to IndexedDB`, 'ok');
   });
-  $('btn-cap-clear').addEventListener('click', () => {
-    capture.clear();
+  $('btn-cap-clear').addEventListener('click', async () => {
+    await capture.clear();
     renderCapturePanel();
-    toast('Cleared localStorage capture buffer', 'ok');
+    toast('Cleared IndexedDB capture buffer', 'ok');
   });
   $('chk-cap-auto').addEventListener('change', () => {
     capture.autoPersist = $('chk-cap-auto').checked;
@@ -2662,7 +2670,7 @@ async function boot() {
   $('btn-rep-from-cap').addEventListener('click', () => {
     const matched = filterCapturedFrames(capture.frames, getExportFilters(), wasm);
     if (!matched.length) return toast('No captured frames match current filter', 'err');
-    loadReplayVector(matched, { format: 'twai-bridge-capture-v1', source: 'localStorage' }, 'Captured buffer');
+    loadReplayVector(matched, { format: 'twai-bridge-capture-v1', source: 'IndexedDB' }, 'Captured buffer');
     toast(`Loaded ${matched.length} frames into Replay deck`, 'ok');
   });
   $('rep-loop').addEventListener('change', () => {
@@ -2744,12 +2752,23 @@ async function boot() {
     state.fpsHistory.push(recent);
     if (state.fpsHistory.length > 60) state.fpsHistory.shift();
     drawFpsSparkline();
-    capture.persist('sfwa');
-    if (state.activeTab === 'capture') renderCapturePanel();
+    capture.persist().then(() => {
+      if (state.activeTab === 'capture') renderCapturePanel();
+    });
   }, 1000);
 
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      capture.persist();
+      persistConfigNow();
+    }
+  });
+  window.addEventListener('pagehide', () => {
+    capture.persist();
+    persistConfigNow();
+  });
   window.addEventListener('beforeunload', () => {
-    capture.persist('sfwa');
+    capture.persist();
     persistConfigNow();
   });
 
