@@ -113,10 +113,12 @@ jobs:
           name: web-dist
           path: dist
 
-      - name: Fetch mucore and lwIP 2.2.0
+      - name: Fetch mucore (with esp-phy-lib) and lwIP 2.2.0
         run: |
           git clone --depth 1 --branch "${MUCORE_REF}" "${MUCORE_REPO}" third_party/mucore \
             || git clone --depth 1 "${MUCORE_REPO}" third_party/mucore
+          git -C third_party/mucore submodule update --init --depth 1 third_party/esp-phy-lib \
+            || git -C third_party/mucore submodule update --init third_party/esp-phy-lib
           git clone --depth 1 --branch "${LWIP_TAG}" "${LWIP_REPO}" third_party/lwip
 
       - name: Build and run host unit & lwIP integration tests with ASan + UBSan
@@ -135,10 +137,12 @@ jobs:
           name: web-dist
           path: dist
 
-      - name: Fetch mucore and lwIP 2.2.0
+      - name: Fetch mucore (with esp-phy-lib) and lwIP 2.2.0
         run: |
           git clone --depth 1 --branch "${MUCORE_REF}" "${MUCORE_REPO}" third_party/mucore \
             || git clone --depth 1 "${MUCORE_REPO}" third_party/mucore
+          git -C third_party/mucore submodule update --init --depth 1 third_party/esp-phy-lib \
+            || git -C third_party/mucore submodule update --init third_party/esp-phy-lib
           git clone --depth 1 --branch "${LWIP_TAG}" "${LWIP_REPO}" third_party/lwip
 
       - name: Cache Espressif riscv32-esp-elf toolchain

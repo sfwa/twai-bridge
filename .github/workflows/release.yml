@@ -107,10 +107,12 @@ jobs:
           node tests/test_wasm_codecs.mjs
           node tests/test_capture_and_protocol.mjs
 
-      - name: Fetch mucore and lwIP 2.2.0
+      - name: Fetch mucore (with esp-phy-lib) and lwIP 2.2.0
         run: |
           git clone --depth 1 --branch "${MUCORE_REF}" "${MUCORE_REPO}" third_party/mucore \
             || git clone --depth 1 "${MUCORE_REPO}" third_party/mucore
+          git -C third_party/mucore submodule update --init --depth 1 third_party/esp-phy-lib \
+            || git -C third_party/mucore submodule update --init third_party/esp-phy-lib
           git clone --depth 1 --branch "${LWIP_TAG}" "${LWIP_REPO}" third_party/lwip
 
       - name: Run C++17 firmware host unit & lwIP integration tests (ASan + UBSan)
