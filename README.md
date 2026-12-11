@@ -4,102 +4,114 @@
 [![Release](https://img.shields.io/github/v/release/sfwa/twai-bridge?include_prereleases)](https://github.com/sfwa/twai-bridge/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Bare-metal DroneCAN / Wi-Fi / USB WebSerial bridge for ESP32-C3 (`thiemar/mucore` + `lwIP` + `sfwa-dronecan`) with an embedded, pre-compressed `sfwa-dronecan` WebAssembly GUI — also hosted at [`https://twai-bridge.e76.ch`](https://twai-bridge.e76.ch).
+Turn a **$10 ESP32-C3 + $1 CAN transceiver** into a wireless and USB **DroneCAN bus analyzer, parameter editor, real-time plotter, firmware updater, and UDP bridge**, accessible directly from any mobile or desktop web browser with no drivers or apps to install. Soldering takes 10 minutes and the adapter fits just about anywhere, so you can leave it wired into your drone.
 
 ![TWAI-Bridge Web GUI walkthrough across all 8 tabs](docs/ui-demo.gif)
 
-*Embedded WebAssembly GUI walking through Bus Monitor & Packet Dissector, Node Inspector & Parameters, Bridge Configuration, Log Messages, Remote Firmware Update, Traffic Injector, IndexedDB Capture & Replay, and Real-Time Signal Plotter.*
+## Why?
 
-## Highlights
+- **Full DroneCAN diagnostics in one tool:**
+  - **Bus Monitor & Packet Dissector:** Live decoded traffic across all 147 standard DroneCAN DSDL types, with filtering by node, data type, direction, and transfer kind, plus bus utilization tracking (1/2/5-minute average and peak).
+  - **Nodes & Parameters:** Monitor node health/uptime, inspect `GetNodeInfo`, edit/save node parameters, and restart nodes.
+  - **Real-Time Plotter:** Plot multiple nodes and nested fields across multiple charts (time-series or X-vs-Y, auto or fixed axes).
+  - **Remote Firmware Updates:** Flash `.bin` firmware to other DroneCAN nodes on the bus straight from your browser.
+  - **Capture, Replay & Traffic Injection:** Automatically capture traffic in your browser (IndexedDB, configurable rolling buffer), export/import filtered captures, replay recordings onto the bus, or craft and inject arbitrary DroneCAN messages/services.
+- **Works with existing DroneCAN tools:** Simultaneously bridges CAN traffic to standard **DroneCAN UDP multicast (`239.65.82.0:57732`)**, so `pydronecan` (`mcast:0`), ArduPilot, and the DroneCAN GUI Tool work out of the box over Wi-Fi.
+- **Zero-install browser GUI:** Connect over Wi-Fi to **`http://10.65.82.1/`** from any laptop, tablet, or phone (the entire WebAssembly GUI is served directly from the ESP32-C3 — no internet required), or plug in via USB-C and open **[`https://twai-bridge.e76.ch`](https://twai-bridge.e76.ch)** in Chromium for zero-Wi-Fi WebSerial operation.
+- **Safe to plug into any live bus:** Supports **passive autobaud** (`1M / 500k / 250k / 125k` in listen-only mode), defaults to a non-interfering static node ID (`#127`), and can optionally act as a **dynamic node ID allocator** when benchmarking standalone peripherals without a flight controller.
+- **Private by default & fast:** Generates a unique random WPA2 passphrase on first boot (revealed only over USB), handles full-rate **600+ FPS** buses cleanly over both Wi-Fi and USB, and boots instantly from bare-metal firmware.
 
-- **Bare-metal ESP32-C3 (RV32IMC) firmware (`firmware/`):**
-  - Built on [`thiemar/mucore`](https://github.com/thiemar/mucore) (`feat/esp32c3-hal-and-wifi`) + `lwIP 2.2.0` (`NO_SYS=1`) + `sfwa-dronecan` C11 core — zero FreeRTOS, zero heap outside lwIP's fixed static pools.
-  - **Zero-heap WPA2-PSK CCMP SoftAP** (`firmware/src/wifi_ap.cpp`) running directly on `mucore::hal::WifiMac` with IEEE 802.11 Power Save buffering (TIM/PS-Poll/DTIM) and L2 TX retry rate fallback: default SSID `twai-bridge XXXXXX` (lower 3 bytes of eFuse MAC) with a per-device random passphrase generated via hardware TRNG on first boot and revealed over USB Serial only, live-configurable via the Web UI and persisted to SPI flash (`mucore::flash_store`).
-  - **DHCP Server & Hardened HTTP/WebSocket Server:** Serves `10.65.82.1/24`, leases client IPs in `10.65.82.128–10.65.82.192`, streams `dist/web_assets.h` zero-copy from XIP flash on `http://10.65.82.1:80/`, validates `Origin` (`https://twai-bridge.e76.ch` or `http://10.65.82.1`), and exposes `/ws` + `/api/{status,config}`.
-  - **DroneCAN Chapter 4.2 UDP Multicast (`239.65.82.0:57732`):** Bridges TWAI RX/TX directly to native UDP multicast tools (`pydronecan` `mcast:0`, ArduPilot, DroneCAN GUI Tool).
-  - **USB WebSerial (COBS + `0x00` framing):** Uses ESP32-C3 hardware USB Serial/JTAG (`GPIO18`/`GPIO19`) with the same JSON control (`0x01`) and `0x2935` CAN envelope (`0x02`) payloads as WebSocket — enabling zero-Wi-Fi configuration and bus monitoring from [`https://twai-bridge.e76.ch`](https://twai-bridge.e76.ch).
-  - **Native DroneCAN Node & Passive TWAI Autobaud:** Broadcasts `NodeStatus`, responds to `GetNodeInfo`, defaults safely to `static` mode (`#127`) with runtime-selectable `allocator` / `static` / `dynamic` Node ID allocation, and supports `auto` listen-only TWAI autobaud (`1M / 500k / 250k / 125k`) whenever not running as node ID allocator.
-  - **Configurable Board Pinout (`firmware/include/board_config.hpp`):** Defaults to Seeed Studio XIAO ESP32-C3 + 3.3 V CAN transceiver (`SN65HVD234D` or `TJA1051T/3`; `TX=GPIO6`, `RX=GPIO7`, `SILENT/RS=GPIO5`), overridable via CMake flags or a custom board header.
-- **Zero-import `sfwa-dronecan` WebAssembly Web GUI (`dist/index.html.gz`, ~118 KiB):**
-  - Bundles all 147 standard DroneCAN DSDL types in DCSB v4 format with hash-pinned CSP and SFWA branding (`#FF8000` Signal Orange, `#242620` Charcoal, automatic OS light/dark mode).
-  - Bus Monitor & Packet Dissector, Node Inspector & Parameter Editor, Bridge Config (with `localStorage` persistence + JSON export/import), Log Messages, Remote Firmware Update, Traffic Injector, IndexedDB Capture & Replay (default 50,000-frame rolling buffer), and Multi-Chart Real-Time Plotter (multi-select nodes/fields, X-vs-Y mode, auto/fixed scales).
-  - Deployable to Cloudflare Workers Static Assets at [`https://twai-bridge.e76.ch`](https://twai-bridge.e76.ch) via [wrangler.jsonc](wrangler.jsonc).
+---
 
-## Flashing Release Firmware (ESP32-C3)
+## What You Need
 
-Pre-built ESP32-C3 Direct Boot firmware binaries are published on every tagged release on [GitHub Releases](https://github.com/sfwa/twai-bridge/releases/latest).
+1. **Seeed Studio XIAO ESP32-C3** (or any ESP32-C3 board — pins are configurable if building from source)
+2. **3.3 V CAN transceiver** — TI **SN65HVD234D** (8-SOIC) or NXP **TJA1051T/3** (both share the same pinout)
+3. **100 nF ceramic decoupling capacitor** although it'll probably work without (`VCC` to `GND` at the transceiver)
+4. **4-pin JST-GH DroneCAN cable** (and a `120 Ω` termination resistor *only* if the bridge sits at an un-terminated end of the bus, but again, as long as you've got one _somewhere_ it'll probably do fine)
 
-### 1. Download and verify the release binary
+No need for soldering skill! This has no decoupling, no termination, and works _just fine_ (YMMV):
 
-Download `twai-bridge-xiao-esp32c3-<tag>.bin` and `SHA256SUMS.txt` from the [latest release](https://github.com/sfwa/twai-bridge/releases/latest), then verify the checksum:
+<img width="1536" height="1152" alt="IMG_3536" src="https://github.com/user-attachments/assets/78f0ac82-fc4d-4e9c-936e-cc9991c11170" />
 
-```bash
-# macOS / Linux
-shasum -a 256 --check --ignore-missing SHA256SUMS.txt
-```
+---
 
-### 2. Install `esptool`
+## Quick Start
 
-```bash
-pip install --upgrade esptool
-# or run without installing globally:
-# uvx esptool --version
-```
-
-### 3. Flash to the ESP32-C3 (Direct Boot at `0x0`)
-
-Connect the Seeed Studio XIAO ESP32-C3 via USB-C and flash the release binary to offset `0x0`:
-
-```bash
-esptool --chip esp32c3 --port <PORT> --baud 460800 write-flash 0x0 twai-bridge-xiao-esp32c3-vX.Y.Z.bin
-```
-
-Typical serial port paths:
-- **macOS:** `/dev/cu.usbmodem*` (check with `ls /dev/cu.usbmodem*`)
-- **Linux:** `/dev/ttyACM0` (ensure your user is in the `dialout` or `uucp` group)
-- **Windows:** `COM3` (check Device Manager -> Ports)
-
-> [!TIP]
-> - If `esptool` cannot auto-reset the board into download mode, hold **BOOT**, tap **RESET**, release **BOOT**, and re-run the command. Tap **RESET** once flashing finishes if the board does not reboot automatically.
-> - Saved Wi-Fi AP and DroneCAN bridge configuration is stored at the top of flash (`0x3F0000–0x3F2FFF`), so upgrading firmware preserves your settings. To factory-reset configuration back to defaults, erase the config sectors:
->   ```bash
->   esptool --chip esp32c3 --port <PORT> erase-region 0x3F0000 0x2000
->   ```
-
-### 4. First-Boot Connection
-
-- **Via USB-C WebSerial (retrieve initial Wi-Fi passphrase or use without Wi-Fi):** On first boot, the ESP32-C3 generates a random WPA2 passphrase (`xxxx-xxxx-xxxx`) using its hardware TRNG and stores it in flash. Open **[`https://twai-bridge.e76.ch`](https://twai-bridge.e76.ch)** in a Chromium browser, select **USB Serial Device** in the header connection menu, and click **Connect**. The **Bridge** tab reveals the generated Wi-Fi passphrase over USB (and lets you change the SSID, passphrase, or DroneCAN role directly).
-- **Via Wi-Fi SoftAP:** Connect to the SSID `twai-bridge XXXXXX` (`XXXXXX` = lower 3 bytes of the chip MAC) using the passphrase shown over USB. Your device receives a DHCP address in `10.65.82.128–10.65.82.192`.
-  - Open **`http://10.65.82.1/`** in any browser for the embedded Web GUI. (Over Wi-Fi HTTP/WebSocket, the configured Wi-Fi passphrase is never echoed back; connect over USB to view it or enter a new one to update it.)
-  - Native DroneCAN UDP multicast runs concurrently on **`239.65.82.0:57732`** (compatible with `pydronecan` `mcast:0`, ArduPilot, and DroneCAN GUI Tool).
-
-## Hardware Wiring (XIAO ESP32-C3 ↔ SN65HVD234D)
-
-The default `xiao-esp32c3` release binary maps the ESP32-C3 TWAI peripheral directly to a 3.3 V TI **SN65HVD234D** (8-SOIC) CAN transceiver (avoiding strapping pins `GPIO2`/`GPIO8`/`GPIO9` and SPI flash pins):
+### 1. Wire the CAN Transceiver
 
 ![Seeed Studio XIAO ESP32-C3 to TI SN65HVD234D 8-SOIC wiring diagram](docs/xiao-sn65hvd234d-wiring.svg)
 
 | XIAO ESP32-C3 Pin | ESP32-C3 GPIO | SN65HVD234D (8-SOIC) | DroneCAN JST-GH 4-Pin | Notes |
 | --- | --- | --- | --- | --- |
-| **`D4`** | `GPIO6` (`CAN_TX`) | **Pin 1 (`D`)** | — | CAN transmit data input |
-| **`D5`** | `GPIO7` (`CAN_RX`) | **Pin 4 (`R`)** | — | CAN receive data output |
-| **`D3`** | `GPIO5` (`SILENT`) | **Pin 8 (`RS`)** | — | `LOW` = active 1 Mbps, `HIGH` = listen-only / autobaud |
-| **`3V3`** | — | **Pin 3 (`VCC`)** & **Pin 5 (`EN`)** | — | 3.3 V rail only (tie `EN` HIGH) |
-| **`GND`** | — | **Pin 2 (`GND`)** | **Pin 4 (`GND`)** | Common reference with CAN bus |
-| — | — | **Pin 7 (`CANH`)** | **Pin 2 (`CANH`)** | Differential CAN High |
-| — | — | **Pin 6 (`CANL`)** | **Pin 3 (`CANL`)** | Differential CAN Low |
-| `5V` *(NC)* | — | — | `Pin 1 (+5V)` *(NC)* | Leave unconnected when USB-powered |
+| **`D4`** | `GPIO6` (`CAN_TX`) | **Pin 1 (`D`)** | — | CAN transmit |
+| **`D5`** | `GPIO7` (`CAN_RX`) | **Pin 4 (`R`)** | — | CAN receive |
+| **`D3`** | `GPIO5` (`SILENT`) | **Pin 8 (`RS`)** | — | `LOW` = active, `HIGH` = listen-only / autobaud |
+| **`3V3`** | — | **Pin 3 (`VCC`)** & **Pin 5 (`EN`)** | — | **3.3 V only** (tie `EN` to `3V3` on SN65HVD234D) |
+| **`GND`** | — | **Pin 2 (`GND`)** | **Pin 4 (`GND`)** | Common ground with CAN bus |
+| — | — | **Pin 7 (`CANH`)** | **Pin 2 (`CANH`)** | CAN High |
+| — | — | **Pin 6 (`CANL`)** | **Pin 3 (`CANL`)** | CAN Low |
+| `5V` *(NC)* | — | — | `Pin 1 (+5V)` *(NC)* | Leave disconnected when USB-powered |
 
-**Electrical notes:**
-- **3.3 V supply only:** The `SN65HVD234D` is rated for 3.0–3.6 V (`3.6 V` abs max) — never power it from the XIAO `5V` pad.
-- **Decoupling (`C1`):** Place a `100 nF` ceramic capacitor as close as possible between `Pin 3 (VCC)` and `Pin 2 (GND)`.
-- **Silent / listen-only (`RS`):** `Pin 8 (RS)` matches `TWAI_CAN_SILENT_ACTIVE_HIGH=1`. Adding an optional `10 kΩ` pull-up from `RS` to `3V3` keeps the transceiver in listen-only standby while the MCU is in reset.
-- **Bus termination:** Add a `120 Ω` resistor across `CANH`–`CANL` only if the bridge sits at a physical end of the CAN bus; omit it when tapping into an already-terminated bus.
-- **Other 3.3 V transceivers:** Pin-compatible 3.3 V transceivers with an active-high silent pin (such as NXP `TJA1051T/3`, where `Pin 8` is `S`) use the exact same `GPIO6 / GPIO7 / GPIO5` wiring (without needing `Pin 5 EN` tied high).
+> [!IMPORTANT]
+> - Power the transceiver from **`3V3` only** — `SN65HVD234D` is rated to 3.6 V max; connecting `5V` will damage it.
+> - Place a **`100 nF`** capacitor across transceiver `VCC` and `GND`.
+> - For **`TJA1051T/3`**, the wiring is identical (`Pin 8` is silent `S`; `Pin 5` is `VIO` — connect to `3V3`).
+> - Add an optional `10 kΩ` pull-up from `RS`/`S` to `3V3` to keep the transceiver silent while the MCU is in reset.
 
-## Building from Source
+### 2. Flash the Firmware
 
-### 1. Build WASM and Pre-Compressed Web Assets
+Download `twai-bridge-xiao-esp32c3-<tag>.bin` (and optionally `SHA256SUMS.txt`) from the **[latest GitHub Release](https://github.com/sfwa/twai-bridge/releases/latest)**.
+
+Install [`esptool`](https://github.com/espressif/esptool) if you don't already have it:
+
+```bash
+pip install --upgrade esptool
+```
+
+Verify the download (optional) and flash directly to offset `0x0` over USB-C:
+
+```bash
+shasum -a 256 --check --ignore-missing SHA256SUMS.txt
+esptool --chip esp32c3 --port <PORT> --baud 460800 write-flash 0x0 twai-bridge-xiao-esp32c3-<tag>.bin
+```
+
+Common serial ports:
+- **macOS:** `/dev/cu.usbmodem*` (`ls /dev/cu.usbmodem*`)
+- **Linux:** `/dev/ttyACM0` (user in `dialout` or `uucp` group)
+- **Windows:** `COM3` (check Device Manager → Ports)
+
+> [!TIP]
+> - If `esptool` cannot auto-enter download mode, hold **BOOT**, tap **RESET**, release **BOOT**, and re-run.
+> - Firmware upgrades preserve your saved Wi-Fi and CAN settings (stored at `0x3F0000–0x3F2FFF`). To factory-reset saved settings:
+>   `esptool --chip esp32c3 --port <PORT> erase-region 0x3F0000 0x2000`
+
+### 3. Connect and Get Your Wi-Fi Password
+
+1. **Connect over USB-C first:** Open **[`https://twai-bridge.e76.ch`](https://twai-bridge.e76.ch)** in Chrome, Edge, or Brave, choose **USB Serial Device** from the top connection menu, and click **Connect**.
+2. **View or customize Wi-Fi credentials:** Open the **Bridge** tab to read the random WPA2 passphrase generated on first boot (for security, the passphrase is only shown over USB, never over Wi-Fi). You can also set your own SSID, passphrase, Wi-Fi channel, CAN bitrate (`auto` or fixed), and DroneCAN role (`static`, `allocator`, or `dynamic`), then click **Apply Bridge Config**.
+3. **Go wireless (optional):** Join the Wi-Fi network **`twai-bridge XXXXXX`** from any laptop, tablet, or phone (DHCP assigns `10.65.82.128–192`), then:
+   - Open **`http://10.65.82.1/`** in any browser for the embedded GUI (works completely offline), or
+   - Point `pydronecan` (`mcast:0`), ArduPilot, or DroneCAN GUI Tool at **`239.65.82.0:57732`**.
+
+---
+
+## Common Workflows
+
+| Goal | Recommended Setup |
+| --- | --- |
+| **Bench-testing a standalone ESC / airspeed / GPS** (no flight controller on bus) | In the **Bridge** tab, set **Role** to **Allocator**, set **Bitrate** to `1000000` (1 Mbps), click **Apply Bridge Config** — the bridge allocates node IDs so you can inspect parameters, plot signals, and flash firmware. |
+| **Sniffing a live aircraft bus without interfering** | Set **Role** to **Static** (default `#127`) and **Bitrate** to **Auto** — the transceiver stays listen-only until it locks onto the bus bitrate. |
+| **Capturing a flight or bench issue for offline review** | Use the **Capture & Replay** tab to download filtered captures (`.ndjson` / `.json`), then load them later in the browser (even offline) or replay them onto a bench bus. |
+| **Trying the UI without hardware** | Open [`https://twai-bridge.e76.ch`](https://twai-bridge.e76.ch) and select **Demo Bus** from the connection menu. |
+
+---
+
+## Building from Source & Architecture
+
+TWAI-Bridge is bare-metal ESP32-C3 (RV32IMC) firmware built on [`thiemar/mucore`](https://github.com/thiemar/mucore) (`feat/esp32c3-hal-and-wifi`), `lwIP 2.2.0` (`NO_SYS=1`), and the `sfwa-dronecan` C11 core — no FreeRTOS and no dynamic heap outside lwIP's fixed pools. The Web GUI compiles `sfwa-dronecan` to WebAssembly (`~121 KiB` gzipped) and streams zero-copy from flash.
+
+### Build Web GUI & WASM
 
 Requires `clang --target=wasm32`, `lld`, and Python 3.12+:
 
@@ -107,51 +119,34 @@ Requires `clang --target=wasm32`, `lld`, and Python 3.12+:
 python3 tools/build_web.py
 ```
 
-Outputs:
-- `dist/index.html` & `dist/site/index.html` — self-contained HTML with inlined WASM (for local viewing and Cloudflare `wrangler.jsonc` hosting at `https://twai-bridge.e76.ch`)
-- `dist/index.html.gz` — gzip level-9 pre-compressed asset for ESP32-C3 flash
-- `dist/web_assets.h` — C header (`twai_web_index_html_gz[]`, `twai_web_index_html_gz_len`, `TWAI_WEB_INDEX_ETAG`)
+### Build ESP32-C3 Firmware
 
-### 2. Build ESP32-C3 Firmware
-
-Requires the Espressif `riscv32-esp-elf` toolchain (auto-detected from `PATH` or `../toolchains/riscv32-esp-elf-*/bin`), [`thiemar/mucore`](https://github.com/thiemar/mucore) (`feat/esp32c3-hal-and-wifi`), and `lwIP 2.2.0`:
+Requires Espressif `riscv32-esp-elf` GCC, `thiemar/mucore` (with `third_party/esp-phy-lib`), and `lwIP 2.2.0`:
 
 ```bash
 python3 tools/build_firmware.py
-# Custom board pins example:
+# Custom board pinout example:
 python3 tools/build_firmware.py --board custom-c3 --can-tx 4 --can-rx 5 --can-silent 3
 ```
 
-Outputs in `build/firmware/`:
-- `twai_bridge.elf` — RV32IMC ELF verified for single-precision float only, fault vectors, and DRAM/IRAM/stack limits
-- `twai_bridge.bin` — ESP32-C3 Direct Boot binary (flash at `0x0`)
-- `twai_bridge_e9.bin` — verified ESP-IDF `0xE9` image
-
-### 3. Run Local Development Bridge
+### Local Development Bridge & Tests
 
 ```bash
-python3 tools/dev_bridge.py --port 8080 --mcast 0
-# Or without CAN hardware / multicast (built-in DroneCAN simulator):
+# Local simulator / UDP multicast dev bridge:
 python3 tools/dev_bridge.py --port 8080 --no-mcast --sim
-```
 
-### 4. Run Automated Tests
-
-```bash
-# Web / WASM / COBS / Plotter / Config tests
+# Automated Web / WASM / protocol tests:
 node tests/test_wasm_codecs.mjs
 node tests/test_capture_and_protocol.mjs
 
-# Native host C++17 firmware unit tests + end-to-end WifiSta <-> WifiAp <-> lwIP DHCP/ARP/ICMP/HTTP/WS tests
+# Firmware C++17 host unit + end-to-end Wi-Fi/lwIP integration tests (ASan + UBSan):
 python3 tools/run_host_tests.py --asan
 ```
 
-## Releases & Documentation
+## Documentation & Releases
 
-TWAI-Bridge follows [Semantic Versioning](https://semver.org) with [firmware/include/version.hpp](firmware/include/version.hpp) as the single source of truth for firmware, CMake, Web GUI, and citation metadata.
-
-- [RELEASING.md](RELEASING.md) — compatibility contract, release gates, and tagging/publishing procedure
-- [CHANGELOG.md](CHANGELOG.md) — user-facing change history
-- [CONTRIBUTING.md](CONTRIBUTING.md) — pull request checklist and local verification commands
-- [docs/protocol.md](docs/protocol.md) — complete network, DroneCAN UDP (`0x2934`), WebSocket/WebSerial (`0x2935`/COBS), and capture vector specifications
+- [CHANGELOG.md](CHANGELOG.md) — release history
+- [docs/protocol.md](docs/protocol.md) — UDP (`0x2934`), WebSocket/WebSerial (`0x2935`/COBS), REST, and capture vector formats
+- [RELEASING.md](RELEASING.md) — compatibility contract and release process
+- [CONTRIBUTING.md](CONTRIBUTING.md) — development setup and PR checklist
 - [CITATION.cff](CITATION.cff) — software citation metadata
