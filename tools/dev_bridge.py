@@ -163,7 +163,7 @@ class DevBridgeServer:
             "type": "status",
             "device": "twai-bridge (dev_bridge.py)",
             "hardware": "Host Bridge / ESP32-C3 Emulator",
-            "firmware_version": "0.1.0-dev",
+            "firmware_version": "0.1.0",
             "ip": host,
             "dhcp_range": "10.65.82.128-10.65.82.192",
             "udp_mcast": f"{MCAST_BASE}.{mcast_bus if mcast_bus is not None else 0}:{MCAST_PORT}",

@@ -10,6 +10,8 @@ and **Fixed**.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-11
+
 ### Added
 
 - Bare-metal ESP32-C3 (RV32IMC) firmware built on `thiemar/mucore`, `lwIP 2.2.0`
@@ -22,13 +24,15 @@ and **Fixed**.
   (`24 -> 12 -> 6 Mbps`).
 - Embedded DHCPv4 server (`10.65.82.1/24`, pool `10.65.82.128-192`), zero-copy
   flash-streaming HTTP/1.1 + RFC 6455 WebSocket server on `10.65.82.1:80`
-  (with `Origin` allowlisting and per-client flow control), DroneCAN Chapter 4.2
-  UDP multicast bridge (`239.65.82.0:57732`), lock-free SPSC CAN/network bridge
-  queues, and COBS-framed USB Serial/JTAG WebSerial bridge.
+  (8-slot pool with stale-slot reclamation, `Origin` allowlisting, per-client
+  flow control, and binary CAN frame batch coalescing for full-rate 600+ FPS
+  streaming), IGMPv1/v2/v3-gated DroneCAN Chapter 4.2 UDP multicast bridge
+  (`239.65.82.0:57732`), lock-free SPSC CAN/network bridge queues, and
+  COBS-framed USB Serial/JTAG WebSerial bridge.
 - Native DroneCAN node (`NodeStatus`, `GetNodeInfo`, safe `static` `#127`
   default with runtime-selectable centralized allocator / static / dynamic
   client modes) and passive TWAI autobaud (`1M / 500k / 250k / 125k`).
-- Self-contained `sfwa-dronecan` WebAssembly Web GUI (~118 KiB gzipped in XIP
+- Self-contained `sfwa-dronecan` WebAssembly Web GUI (~121 KiB gzipped in XIP
   flash with hash-pinned CSP and hosted at `https://twai-bridge.e76.ch`) with
   Bus Monitor & Packet Dissector, Node Inspector & Parameter Editor,
   Multi-Chart Real-Time Plotter, Traffic Injector, Remote Firmware Update, Log

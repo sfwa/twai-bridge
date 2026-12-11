@@ -2,7 +2,8 @@ cff-version: 1.2.0
 type: software
 message: "If you use this software, please cite it using the metadata from this file."
 title: "SFWA TWAI-Bridge"
-version: "0.1.0-dev"
+version: "0.1.0"
+date-released: "2026-12-11"
 abstract: >-
   Bare-metal ESP32-C3 (RV32IMC) DroneCAN / Wi-Fi / USB WebSerial bridge
   firmware built on mucore, lwIP, and sfwa-dronecan, paired with an embedded,

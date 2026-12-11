@@ -26,8 +26,9 @@ converging; breaking changes are still called out in [CHANGELOG.md](CHANGELOG.md
     `GET /ws`).
   - Capture vector file format (`twai-bridge-capture-v1` NDJSON/JSON).
 - **Default network & flash layout**:
-  - SoftAP IPv4 (`10.65.82.1/24`), DHCP pool (`10.65.82.128–192`), and default
-    MAC-derived SSID/password (`twai-bridge XXXXXX` / `twai-xxxxxx`).
+  - SoftAP IPv4 (`10.65.82.1/24`), DHCP pool (`10.65.82.128–192`), MAC-derived
+    default SSID (`twai-bridge XXXXXX`), and hardware-TRNG first-boot WPA2
+    passphrase (`xxxx-xxxx-xxxx`, revealed over USB Serial only).
   - Direct Boot flash offset (`0x0`) and persistent SPI flash config schema
     (`BridgeConfig` CRC-verified ping-pong store — upgrades preserve saved AP
     and DroneCAN settings within a major version).
@@ -74,10 +75,11 @@ What CI builds and tests is what is supported.
 
 - Patch releases follow when fixes are ready. Minor releases ship when a
   coherent set of features is complete and hardware-verified.
-- `main` holds the next release. Between releases,
-  `TWAI_BRIDGE_VERSION_PRERELEASE` on `main` is `"dev"` and the version is the
-  next planned release (e.g. `0.1.0-dev`), so development builds are never
-  mistaken for a tagged release.
+- `main` holds the next release. Once development resumes after a release, the
+  first subsequent change on `main` sets `TWAI_BRIDGE_VERSION_PRERELEASE` to
+  `"dev"` and advances the version to the next planned release (e.g.
+  `0.2.0-dev`), so development builds are never mistaken for a tagged release
+  without introducing an immediate post-release version-bump commit.
 - When a fix must ship without what is on `main`, cut a maintenance branch
   `release/X.Y` from tag `vX.Y.Z` and cherry-pick the fix.
 
@@ -125,7 +127,8 @@ A release candidate or release is cut from a commit on which all of these pass:
 4. Review the published GitHub Release notes (refine from the `CHANGELOG.md`
    section using the template below, add hardware verification notes and
    known limitations).
-5. On `main`, advance [firmware/include/version.hpp](firmware/include/version.hpp)
+5. Leave `main` at the released version until the first subsequent change; that
+   change advances [firmware/include/version.hpp](firmware/include/version.hpp)
    and [CITATION.cff](CITATION.cff) to the next planned version with
    `TWAI_BRIDGE_VERSION_PRERELEASE "dev"`.
 
